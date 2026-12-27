@@ -1,0 +1,172 @@
+param(
+    [string]$RomsDir = "G:\FCEUMM\NES",
+    [string]$ArtDir  = "G:\FCEUMM\art",
+    [switch]$Overwrite
+)
+
+$ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+Add-Type -AssemblyName System.Drawing
+
+$BaseUrl = "https://thumbnails.libretro.com/Nintendo%20-%20Nintendo%20Entertainment%20System/Named_Boxarts/"
+$RomExts = @(".nes", ".zip", ".fds", ".unf", ".unif")
+
+function Sanitize-LibretroName([string]$name) {
+    return ($name -replace '[&*/:`<>?\\|"]', '_').Trim()
+}
+
+function Get-Candidates([string]$stem) {
+    $cands = New-Object System.Collections.Generic.List[string]
+    function Add-Cand([string]$n) {
+        $n = $n.Trim()
+        if ($n -and -not $cands.Contains($n)) { $cands.Add($n) }
+    }
+
+    Add-Cand $stem
+    Add-Cand (Sanitize-LibretroName $stem)
+
+    $noBrackets = ($stem -replace '\s*\[[^\]]*\]', '').Trim()
+    Add-Cand $noBrackets
+    Add-Cand (Sanitize-LibretroName $noBrackets)
+
+    $noRev = ($noBrackets -replace '\s*\((Rev|Beta|Proto|Sample|Virtual Console|Switch Online|Unl)[^)]*\)', '').Trim()
+    Add-Cand $noRev
+    Add-Cand (Sanitize-LibretroName $noRev)
+
+    $baseTitle = ($noBrackets -replace '\s*\([^)]*\)', '').Trim()
+    $baseTitle = Sanitize-LibretroName $baseTitle
+    if ($baseTitle) {
+        foreach ($region in @("(USA)", "(USA, Europe)", "(World)", "(Europe)", "(Japan)", "(Japan, USA)")) {
+            Add-Cand "$baseTitle $region"
+        }
+        Add-Cand $baseTitle
+    }
+    return $cands
+}
+
+function Save-ResizedJpeg([byte[]]$bytes, [string]$outPath) {
+    $ms = New-Object System.IO.MemoryStream(,$bytes)
+    $src = [System.Drawing.Image]::FromStream($ms)
+    try {
+        $maxDim = 256
+        $w = $src.Width
+        $h = $src.Height
+        if ($w -gt $maxDim -or $h -gt $maxDim) {
+            if ($w -ge $h) {
+                $nw = $maxDim
+                $nh = [int][Math]::Round($h * $maxDim / $w)
+            } else {
+                $nh = $maxDim
+                $nw = [int][Math]::Round($w * $maxDim / $h)
+            }
+        } else {
+            $nw = $w
+            $nh = $h
+        }
+        if ($nw -lt 1) { $nw = 1 }
+        if ($nh -lt 1) { $nh = 1 }
+
+        $bmp = New-Object System.Drawing.Bitmap($nw, $nh)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+            $g.Clear([System.Drawing.Color]::FromArgb(255, 16, 16, 24))
+            $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $g.DrawImage($src, 0, 0, $nw, $nh)
+        } finally {
+            $g.Dispose()
+        }
+
+        $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() |
+                 Where-Object { $_.MimeType -eq "image/jpeg" } |
+                 Select-Object -First 1
+        $encParams = New-Object System.Drawing.Imaging.EncoderParameters(1)
+        $encParams.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter(
+            [System.Drawing.Imaging.Encoder]::Quality, [long]85
+        )
+        try {
+            $bmp.Save($outPath, $codec, $encParams)
+        } finally {
+            $bmp.Dispose()
+        }
+    } finally {
+        $src.Dispose()
+        $ms.Dispose()
+    }
+}
+
+if (-not (Test-Path -LiteralPath $RomsDir)) {
+    Write-Host "ERROR: ROM folder not found: $RomsDir" -ForegroundColor Red
+    Write-Host "Check your USB drive letter and ROM folder name." -ForegroundColor Yellow
+    exit 1
+}
+
+if (-not (Test-Path -LiteralPath $ArtDir)) {
+    New-Item -ItemType Directory -Path $ArtDir -Force | Out-Null
+}
+
+$files = Get-ChildItem -LiteralPath $RomsDir -File |
+         Where-Object { $RomExts -contains $_.Extension.ToLowerInvariant() } |
+         Sort-Object Name
+
+Write-Host "Found $($files.Count) NES game(s) in: $RomsDir"
+Write-Host "Saving 256x256 JPG box art to: $ArtDir"
+Write-Host ""
+
+$wc = New-Object System.Net.WebClient
+$wc.Headers.Add("User-Agent", "FCEUmm-PS2-WinArtFetcher/1.0")
+
+$saved = 0
+$skipped = 0
+$missing = 0
+$seen = @{}
+
+foreach ($file in $files) {
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
+    if (-not $stem -or $seen.ContainsKey($stem)) { continue }
+    $seen[$stem] = $true
+
+    $outJpg = Join-Path $ArtDir "$stem.jpg"
+    $outPng = Join-Path $ArtDir "$stem.png"
+    if (-not $Overwrite -and ((Test-Path -LiteralPath $outJpg) -or (Test-Path -LiteralPath $outPng))) {
+        Write-Host "[SKIP] $stem" -ForegroundColor DarkGray
+        $skipped++
+        continue
+    }
+
+    $found = $false
+    foreach ($cand in (Get-Candidates $stem)) {
+        $url = $BaseUrl + [Uri]::EscapeDataString("$cand.png")
+        try {
+            $bytes = $wc.DownloadData($url)
+            if ($bytes.Length -ge 8) {
+                Save-ResizedJpeg $bytes $outJpg
+                $kb = [int][Math]::Ceiling((Get-Item -LiteralPath $outJpg).Length / 1024)
+                Write-Host "[OK]   $stem ($kb KB)" -ForegroundColor Green
+                $saved++
+                $found = $true
+                break
+            }
+        } catch [System.Net.WebException] {
+            $resp = $_.Exception.Response
+            if ($resp -and [int]$resp.StatusCode -eq 404) {
+                continue
+            }
+            Write-Host "[ERR]  $stem ($($_.Exception.Message))" -ForegroundColor Red
+            break
+        } catch {
+            Write-Host "[ERR]  $stem ($($_.Exception.Message))" -ForegroundColor Red
+            break
+        }
+    }
+
+    if (-not $found) {
+        Write-Host "[MISS] $stem" -ForegroundColor Yellow
+        $missing++
+    }
+}
+
+$wc.Dispose()
+Write-Host ""
+Write-Host "Done! Saved: $saved  |  Skipped: $skipped  |  Missing: $missing" -ForegroundColor Cyan
+Write-Host "Your box art is ready in: $ArtDir"
+Write-Host "Safely eject G:, plug into PS2, open fceu-packed.elf, and highlight a game!"
