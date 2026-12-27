@@ -603,10 +603,10 @@ void PS2Art_DrawPanel(GSGLOBAL *gsGlobal,
         draw_centered_clipped(status_text, cx, box_y2 + 4, pw - 10, 5, highlight_color);
     }
     if (ph >= 180) {
-        draw_centered_clipped(autofetch_on ? "R1: Fetch (Auto)" : "R1: Fetch Art",
+        draw_centered_clipped(autofetch_on ? "SQ:Search R1:Auto" : "SQ:Search  R1:Art",
                               cx, box_y2 + 4 + FONT_HEIGHT + 2, pw - 10, 5, text_color);
     }
     else {
-        draw_centered_clipped("R1: Fetch", cx, box_y2 + 4 + FONT_HEIGHT, pw - 10, 5, text_color);
+        draw_centered_clipped("SQ:Search R1:Art", cx, box_y2 + 4 + FONT_HEIGHT, pw - 10, 5, text_color);
     }
 }

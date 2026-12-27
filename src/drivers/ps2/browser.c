@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <ctype.h>
 #include <fileio.h>
 #include <fileXio.h>
 #include <fileXio_rpc.h>
@@ -41,6 +42,8 @@ int oldselect = -1;
 s8 selected = 0;
 u8 selected_dir = 0;
 static u8 art_fetch_req = 0;
+static u8 search_open_req = 0;
+static u8 search_clear_req = 0;
 extern int FONT_HEIGHT;
 extern int FONT_WIDTH;
 char path[4096] = "path";
@@ -146,6 +149,12 @@ int RomBrowserInput(int files_too, int inside_menu)
         }
         if ((new_pad[0] & PAD_R1) && !inside_menu) {
             art_fetch_req = 1;
+        }
+        if ((new_pad[0] & PAD_SQUARE) && !inside_menu) {
+            search_open_req = 1;
+        }
+        if ((new_pad[0] & PAD_CROSS) && !inside_menu) {
+            search_clear_req = 1;
         }
     }
   return ret[1];
@@ -543,8 +552,293 @@ static void art_arm_debounce(void)
     g_art_alarm_id = SetAlarm(ticks, art_debounce_cb, &g_art_alarm_gen);
 }
 
+static int str_contains_ci(const char *hay, const char *needle)
+{
+    size_t nlen;
+    const char *p;
+
+    if (!needle || !needle[0])
+        return 1;
+    if (!hay || !hay[0])
+        return 0;
+
+    nlen = strlen(needle);
+    for (p = hay; *p; p++) {
+        size_t i;
+        for (i = 0; i < nlen; i++) {
+            if (!p[i])
+                return 0;
+            if (tolower((unsigned char)p[i]) != tolower((unsigned char)needle[i]))
+                break;
+        }
+        if (i == nlen)
+            return 1;
+    }
+    return 0;
+}
+
+static int count_search_matches(entries *FileEntry, int n, const char *query)
+{
+    int i, count = 0;
+    for (i = 0; i < n; i++) {
+        if (!strcmp(FileEntry[i].filename, ".."))
+            continue;
+        if (str_contains_ci(FileEntry[i].filename, query))
+            count++;
+    }
+    return count;
+}
+
+static void rebuild_search_filter(entries *FileEntry,
+                                  int n,
+                                  int first_file,
+                                  const char *query,
+                                  int *vis_idx,
+                                  int *vis_n_out,
+                                  int *vis_first_out)
+{
+    int i;
+    int vn = 0;
+    int vf = FILEENTRY_SIZE;
+
+    if (!query || !query[0]) {
+        for (i = 0; i < n; i++)
+            vis_idx[i] = i;
+        *vis_n_out = n;
+        *vis_first_out = first_file;
+        return;
+    }
+
+    for (i = 0; i < n; i++) {
+        if (!strcmp(FileEntry[i].filename, ".."))
+            continue;
+        if (str_contains_ci(FileEntry[i].filename, query)) {
+            if (!FileEntry[i].dircheck && vf == FILEENTRY_SIZE)
+                vf = vn;
+            vis_idx[vn++] = i;
+        }
+    }
+    *vis_n_out = vn;
+    *vis_first_out = vf;
+}
+
+static void draw_kb_box(GSGLOBAL *gsGlobal, int x1, int y1, int x2, int y2, int t, int z, u64 col)
+{
+    gsKit_prim_sprite(gsGlobal, (float)x1, (float)y1, (float)x2, (float)(y1 + t), z, col);
+    gsKit_prim_sprite(gsGlobal, (float)x1, (float)y1, (float)(x1 + t), (float)y2, z, col);
+    gsKit_prim_sprite(gsGlobal, (float)(x2 - t), (float)y1, (float)x2, (float)y2, z, col);
+    gsKit_prim_sprite(gsGlobal, (float)x1, (float)(y2 - t), (float)x2, (float)y2, z, col);
+}
+
+static void run_search_keyboard(entries *FileEntry, int n, char *query, size_t query_sz)
+{
+    static const char rows[4][10] = {
+        { '1','2','3','4','5','6','7','8','9','0' },
+        { 'A','B','C','D','E','F','G','H','I','J' },
+        { 'K','L','M','N','O','P','Q','R','S','T' },
+        { 'U','V','W','X','Y','Z','-','\'','!','&' }
+    };
+    static const char *actions[4] = { "SPACE", "DEL", "CLR", "OK" };
+    int cur_r = 1;
+    int cur_c = 0;
+    int dirty = 1;
+    int compact = (gsGlobal->Height < 300) ? 1 : 0;
+    int kb_w = 380;
+    int row_h = compact ? 19 : 26;
+    int kb_h = compact ? 196 : 238;
+    int kx1 = (gsGlobal->Width - kb_w) / 2;
+    int ky1 = (gsGlobal->Height - kb_h) / 2;
+    int kx2 = kx1 + kb_w;
+    int ky2 = ky1 + kb_h;
+    int grid_y = ky1 + (compact ? 60 : 72);
+    int grid_x = kx1 + 20;
+    int cell_w = 34;
+
+    art_cancel_debounce();
+
+    while (1) {
+        int r, c;
+        u32 paddata, new_pad;
+
+        if (dirty) {
+            char qbuf[80];
+            char mbuf[48];
+            int matches = count_search_matches(FileEntry, n, query);
+
+            gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x00, 0x00));
+            gsKit_prim_sprite(gsGlobal, (float)kx1, (float)ky1, (float)kx2, (float)ky2,
+                              1, GS_SETREG_RGBA(0x10, 0x10, 0x1E, 0x00));
+            draw_kb_box(gsGlobal, kx1, ky1, kx2, ky2, 3, 2, FCEUSkin.frame);
+
+            printXY("Search NES Games", kx1 + 16, ky1 + 8, 4, FCEUSkin.highlight, 1, 0);
+            snprintf(mbuf, sizeof(mbuf), "Matches: %d", matches);
+            printXY(mbuf, kx2 - 16 - ((int)strlen(mbuf) * FONT_WIDTH), ky1 + 8, 4, FCEUSkin.textcolor, 1, 0);
+
+            /* Query input box */
+            {
+                int qb_y1 = ky1 + (compact ? 26 : 32);
+                int qb_y2 = qb_y1 + (compact ? 24 : 28);
+                gsKit_prim_sprite(gsGlobal, (float)(kx1 + 14), (float)qb_y1,
+                                  (float)(kx2 - 14), (float)qb_y2,
+                                  2, GS_SETREG_RGBA(0x20, 0x20, 0x32, 0x00));
+                draw_kb_box(gsGlobal, kx1 + 14, qb_y1, kx2 - 14, qb_y2, 1, 3, FCEUSkin.frame);
+                snprintf(qbuf, sizeof(qbuf), "%s_", query);
+                printXY(qbuf, kx1 + 22, qb_y1 + (compact ? 4 : 6), 4, FCEUSkin.textcolor, 1, 0);
+            }
+
+            /* 4x10 character grid */
+            for (r = 0; r < 4; r++) {
+                int ry = grid_y + r * row_h;
+                for (c = 0; c < 10; c++) {
+                    char ch[2];
+                    int rx = grid_x + c * cell_w;
+                    int is_cur = (cur_r == r && cur_c == c);
+                    ch[0] = rows[r][c];
+                    ch[1] = '\0';
+                    if (is_cur) {
+                        gsKit_prim_sprite(gsGlobal, (float)rx, (float)ry,
+                                          (float)(rx + cell_w - 4), (float)(ry + row_h - 3),
+                                          2, GS_SETREG_RGBA(0x40, 0x48, 0x70, 0x00));
+                        draw_kb_box(gsGlobal, rx, ry, rx + cell_w - 4, ry + row_h - 3, 1, 3, FCEUSkin.highlight);
+                    }
+                    else {
+                        gsKit_prim_sprite(gsGlobal, (float)rx, (float)ry,
+                                          (float)(rx + cell_w - 4), (float)(ry + row_h - 3),
+                                          2, GS_SETREG_RGBA(0x1C, 0x1C, 0x2C, 0x00));
+                    }
+                    printXY(ch, rx + 11, ry + (compact ? 2 : 4), 4,
+                            is_cur ? FCEUSkin.highlight : FCEUSkin.textcolor, 1, 0);
+                }
+            }
+
+            /* Action row: SPACE, DEL, CLR, OK */
+            {
+                int ay = grid_y + 4 * row_h + (compact ? 2 : 4);
+                int aw = 82;
+                int gap = 4;
+                for (c = 0; c < 4; c++) {
+                    int ax = grid_x + c * (aw + gap);
+                    int is_cur = (cur_r == 4 && cur_c == c);
+                    int label_x = ax + (aw - ((int)strlen(actions[c]) * FONT_WIDTH)) / 2;
+                    if (is_cur) {
+                        gsKit_prim_sprite(gsGlobal, (float)ax, (float)ay,
+                                          (float)(ax + aw), (float)(ay + row_h - 3),
+                                          2, GS_SETREG_RGBA(0x40, 0x48, 0x70, 0x00));
+                        draw_kb_box(gsGlobal, ax, ay, ax + aw, ay + row_h - 3, 1, 3, FCEUSkin.highlight);
+                    }
+                    else {
+                        gsKit_prim_sprite(gsGlobal, (float)ax, (float)ay,
+                                          (float)(ax + aw), (float)(ay + row_h - 3),
+                                          2, GS_SETREG_RGBA(0x24, 0x24, 0x38, 0x00));
+                    }
+                    printXY(actions[c], label_x, ay + (compact ? 2 : 4), 4,
+                            is_cur ? FCEUSkin.highlight : FCEUSkin.textcolor, 1, 0);
+                }
+            }
+
+            printXY("O:Type SQ:Del R1:Spc START:OK TR:Back",
+                    kx1 + 18, ky2 - (compact ? 20 : 24), 4,
+                    GS_SETREG_RGBA(0xC0, 0xC0, 0xD8, 0x00), 1, 0);
+
+            DrawScreen(gsGlobal);
+            dirty = 0;
+        }
+
+        padGetState(0, 0);
+        if (padRead(0, 0, &buttons[0]) == 0)
+            continue;
+        paddata = 0xffff ^ buttons[0].btns;
+        new_pad = paddata & ~old_pad[0];
+        old_pad[0] = paddata;
+
+        if (new_pad & PAD_UP) {
+            cur_r--;
+            if (cur_r < 0) cur_r = 4;
+            if (cur_r == 4 && cur_c > 3) cur_c = cur_c * 4 / 10;
+            dirty = 1;
+        }
+        if (new_pad & PAD_DOWN) {
+            cur_r++;
+            if (cur_r > 4) cur_r = 0;
+            if (cur_r == 4 && cur_c > 3) cur_c = cur_c * 4 / 10;
+            dirty = 1;
+        }
+        if (new_pad & PAD_LEFT) {
+            int maxc = (cur_r == 4) ? 4 : 10;
+            cur_c--;
+            if (cur_c < 0) cur_c = maxc - 1;
+            dirty = 1;
+        }
+        if (new_pad & PAD_RIGHT) {
+            int maxc = (cur_r == 4) ? 4 : 10;
+            cur_c++;
+            if (cur_c >= maxc) cur_c = 0;
+            dirty = 1;
+        }
+        if (new_pad & PAD_SQUARE) {
+            size_t l = strlen(query);
+            if (l > 0) {
+                query[l - 1] = '\0';
+                dirty = 1;
+            }
+        }
+        if (new_pad & PAD_R1) {
+            size_t l = strlen(query);
+            if (l + 1 < query_sz) {
+                query[l] = ' ';
+                query[l + 1] = '\0';
+                dirty = 1;
+            }
+        }
+        if (new_pad & PAD_SELECT) {
+            query[0] = '\0';
+            dirty = 1;
+        }
+        if (new_pad & PAD_START) {
+            break;
+        }
+        if (new_pad & PAD_TRIANGLE) {
+            break;
+        }
+        if (new_pad & PAD_CIRCLE) {
+            size_t l = strlen(query);
+            if (cur_r < 4) {
+                if (l + 1 < query_sz) {
+                    query[l] = rows[cur_r][cur_c];
+                    query[l + 1] = '\0';
+                    dirty = 1;
+                }
+            }
+            else {
+                if (cur_c == 0) { /* SPACE */
+                    if (l + 1 < query_sz) {
+                        query[l] = ' ';
+                        query[l + 1] = '\0';
+                        dirty = 1;
+                    }
+                }
+                else if (cur_c == 1) { /* DEL */
+                    if (l > 0) {
+                        query[l - 1] = '\0';
+                        dirty = 1;
+                    }
+                }
+                else if (cur_c == 2) { /* CLR */
+                    query[0] = '\0';
+                    dirty = 1;
+                }
+                else if (cur_c == 3) { /* OK */
+                    break;
+                }
+            }
+        }
+    }
+}
+
 static void draw_browser_frame(entries *FileEntry,
-                               int n,
+                               int *vis_idx,
+                               int vis_n,
+                               int vis_first_file,
                                int selection,
                                int max_item,
                                int menu_id,
@@ -554,7 +848,8 @@ static void draw_browser_frame(entries *FileEntry,
                                int menu_y2,
                                int text_line,
                                int *list_offset_p,
-                               const char *art_status)
+                               const char *art_status,
+                               const char *search_query)
 {
     int i;
     int list_offset;
@@ -563,6 +858,8 @@ static void draw_browser_frame(entries *FileEntry,
     int art_x2 = menu_x2 - 10;
     int art_y2 = menu_y2 - 10;
     int max_name_chars = 63;
+    int filter_active = (menu_id == 0 && search_query && search_query[0] != '\0');
+    int list_bottom = filter_active ? (menu_y2 - FONT_HEIGHT * 2 - 4) : (menu_y2 - FONT_HEIGHT);
 
     if (menu_id == 0) {
         int list_right = art_x1 - 8;
@@ -585,9 +882,15 @@ static void draw_browser_frame(entries *FileEntry,
     }
     *list_offset_p = list_offset;
 
-    for (i = 0; i < n; i++) { // Display list
+    if (vis_n == 0 && filter_active) {
+        printXY("No games match search", menu_x1 + 16, text_line + 16, 3, FCEUSkin.highlight, 1, 0);
+        printXY("Press X to clear", menu_x1 + 16, text_line + 38, 3, FCEUSkin.textcolor, 1, 0);
+    }
+
+    for (i = 0; i < vis_n; i++) { // Display list
+        int real_i = vis_idx[i];
         char name_buf[64];
-        if (i*16+list_offset >= menu_y2 - FONT_HEIGHT) {
+        if (i*16+list_offset >= list_bottom) {
             continue;
         }
         if (i*16+list_offset < text_line) {
@@ -595,7 +898,7 @@ static void draw_browser_frame(entries *FileEntry,
         }
 
         // Draw folder/file icons
-        if (i < first_file_index) {
+        if (i < vis_first_file) {
             drawChar(0x11C, menu_x1+10, i*16+list_offset, 4, GS_SETREG_RGBA(96, 96, 0, 0));
             drawChar(0x11C + 1, menu_x1+10 + FONT_WIDTH, i*16+list_offset, 4, GS_SETREG_RGBA(96, 96, 0, 0));
         }
@@ -604,13 +907,29 @@ static void draw_browser_frame(entries *FileEntry,
             drawChar(0x120 + 1, menu_x1+10 + FONT_WIDTH, i*16+list_offset, 4, GS_SETREG_RGBA(224, 224, 224, 0));
         }
 
-        strzncpy(name_buf, FileEntry[i].displayname, (size_t)max_name_chars);
+        strzncpy(name_buf, FileEntry[real_i].displayname, (size_t)max_name_chars);
         if (i == selection) {
             printXY(name_buf, menu_x1+10 + FONT_WIDTH*2, i*16+list_offset, 2, FCEUSkin.highlight, 1, 0);
         }
         else {
             printXY(name_buf, menu_x1+10 + FONT_WIDTH*2, i*16+list_offset, 2, FCEUSkin.textcolor, 1, 0);
         }
+    }
+
+    if (filter_active) {
+        char sbar[64];
+        int bar_y1 = menu_y2 - FONT_HEIGHT - 8;
+        int bar_x2 = art_x1 - 8;
+        gsKit_prim_sprite(gsGlobal, (float)(menu_x1 + 8), (float)bar_y1,
+                          (float)bar_x2, (float)(menu_y2 - 6),
+                          3, GS_SETREG_RGBA(0x18, 0x1E, 0x30, 0x00));
+        snprintf(sbar, sizeof(sbar), "Find:%s (%d) X:Clr", search_query, vis_n);
+        if ((int)strlen(sbar) > (bar_x2 - menu_x1 - 16) / FONT_WIDTH) {
+            int maxc = (bar_x2 - menu_x1 - 16) / FONT_WIDTH;
+            if (maxc > 0 && maxc < (int)sizeof(sbar))
+                sbar[maxc] = '\0';
+        }
+        printXY(sbar, menu_x1 + 12, bar_y1 + 1, 4, FCEUSkin.highlight, 1, 0);
     }
 
     if (menu_id == 0) {
@@ -650,6 +969,10 @@ char* Browser(int files_too, int menu_id)
     oldselect = -1;
     //entries FileEntry[FILEENTRY_SIZE]; // = malloc(sizeof(entries)*FILEENTRY_SIZE);
     entries *FileEntry = calloc(sizeof(entries), FILEENTRY_SIZE);
+    int *vis_idx = calloc(sizeof(int), FILEENTRY_SIZE);
+    int vis_n = 0;
+    int vis_first_file = FILEENTRY_SIZE;
+    char search_query[32] = "";
 
     int list_offset = text_line;
 
@@ -667,6 +990,8 @@ char* Browser(int files_too, int menu_id)
     int art_has_cached = 0;
     int art_needs_redraw = 0;
     art_fetch_req = 0;
+    search_open_req = 0;
+    search_clear_req = 0;
     art_cancel_debounce();
     if (menu_id == 0) {
         PS2Art_MarkVramDirty();
@@ -779,102 +1104,151 @@ char* Browser(int files_too, int menu_id)
                 //n = listdir(path, FileEntry, files_too);
             }
             strcpy(oldpath, path); // Needed so listdir isn't called every loop
+            search_query[0] = '\0';
+            rebuild_search_filter(FileEntry, n, first_file_index, search_query,
+                                  vis_idx, &vis_n, &vis_first_file);
             oldselect = -1; // So the screen draws on load
             printf("n = %d\n", n);
         }
 
-        // Display list
-        if (selection > (n-1)) { selection = 0; } //selection-(n-1); }
-        if (selection < 0) { selection = (n-1); }
-        if (selection != oldselect) {
-            art_cancel_debounce();
-            art_fetch_req = 0;
-            art_has_cached = 0;
-            art_stem[0] = '\0';
-            art_cached_path[0] = '\0';
-
-            if (menu_id == 0 && n > 0 && selection >= 0 && selection < n) {
-                if (!FileEntry[selection].dircheck && PS2Art_IsRomFile(FileEntry[selection].filename)) {
-                    PS2Art_GetRomStem(FileEntry[selection].filename, art_stem, sizeof(art_stem));
-                    if (PS2Art_FindCached(Settings.savepath, path, art_stem, art_cached_path, sizeof(art_cached_path))) {
-                        if (PS2Art_LoadImageFile(gsGlobal, art_cached_path)) {
-                            art_has_cached = 1;
-                            strcpy(art_status, "Cached");
-                        }
-                        else {
-                            PS2Art_ClearImage();
-                            strcpy(art_status, "Bad Art File");
-                        }
-                    }
-                    else {
-                        PS2Art_ClearImage();
-                        if (Settings.art_autofetch) {
-                            strcpy(art_status, "No Art");
-                            art_arm_debounce();
-                        }
-                        else {
-                            strcpy(art_status, "Auto Off");
-                        }
-                    }
-                }
-                else {
-                    PS2Art_ClearImage();
-                    strcpy(art_status, FileEntry[selection].dircheck ? "Folder" : "");
-                }
-            }
-
-            draw_browser_frame(FileEntry, n, selection, max_item, menu_id,
-                               menu_x1, menu_y1, menu_x2, menu_y2, text_line,
-                               &list_offset, art_status);
-            art_needs_redraw = 0;
+        if (menu_id == 0 && search_open_req) {
+            search_open_req = 0;
+            search_clear_req = 0;
+            run_search_keyboard(FileEntry, n, search_query, sizeof(search_query));
+            rebuild_search_filter(FileEntry, n, first_file_index, search_query,
+                                  vis_idx, &vis_n, &vis_first_file);
+            selection = 0;
+            oldselect = -1;
         }
-        else if (menu_id == 0 && drawn_screen >= 2 && art_stem[0]) {
-            int do_fetch = 0;
-            int force_retry = 0;
-
-            if (art_fetch_req) {
-                art_fetch_req = 0;
-                art_cancel_debounce();
-                do_fetch = 1;
-                force_retry = 1;
-            }
-            else if (g_art_alarm_fired && Settings.art_autofetch && !art_has_cached) {
-                g_art_alarm_fired = 0;
-                do_fetch = 1;
-                force_retry = 0;
-            }
-
-            if (do_fetch) {
-                char fetched_path[1280];
-                strcpy(art_status, "Fetching...");
-                draw_browser_frame(FileEntry, n, selection, max_item, menu_id,
-                                   menu_x1, menu_y1, menu_x2, menu_y2, text_line,
-                                   &list_offset, art_status);
-
-                if (PS2NetArt_FetchArt(art_stem, Settings.savepath,
-                                       fetched_path, sizeof(fetched_path),
-                                       art_status, sizeof(art_status),
-                                       force_retry)) {
-                    if (PS2Art_LoadImageFile(gsGlobal, fetched_path)) {
-                        art_has_cached = 1;
-                    }
-                    else {
-                        PS2Art_ClearImage();
-                        strcpy(art_status, "Decode Err");
-                    }
-                }
-                art_needs_redraw = 1;
-            }
-
-            if (art_needs_redraw) {
-                draw_browser_frame(FileEntry, n, selection, max_item, menu_id,
-                                   menu_x1, menu_y1, menu_x2, menu_y2, text_line,
-                                   &list_offset, art_status);
-                art_needs_redraw = 0;
+        else if (menu_id == 0 && search_clear_req) {
+            search_clear_req = 0;
+            if (search_query[0] != '\0') {
+                search_query[0] = '\0';
+                rebuild_search_filter(FileEntry, n, first_file_index, search_query,
+                                      vis_idx, &vis_n, &vis_first_file);
+                selection = 0;
+                oldselect = -1;
             }
         }
         else {
-            art_fetch_req = 0;
+            search_open_req = 0;
+            search_clear_req = 0;
+        }
+
+        /* Leave room for the search status bar when filtering */
+        {
+            int eff_max = (menu_id == 0 && search_query[0] != '\0' && max_item > 2)
+                              ? (max_item - 1) : max_item;
+
+            // Display list
+            if (vis_n == 0) {
+                selection = 0;
+            }
+            else {
+                if (selection > (vis_n - 1)) { selection = 0; }
+                if (selection < 0) { selection = (vis_n - 1); }
+            }
+
+            if (selection != oldselect) {
+                art_cancel_debounce();
+                art_fetch_req = 0;
+                art_has_cached = 0;
+                art_stem[0] = '\0';
+                art_cached_path[0] = '\0';
+
+                if (menu_id == 0) {
+                    if (vis_n > 0 && selection >= 0 && selection < vis_n) {
+                        int real_sel = vis_idx[selection];
+                        if (!FileEntry[real_sel].dircheck && PS2Art_IsRomFile(FileEntry[real_sel].filename)) {
+                            PS2Art_GetRomStem(FileEntry[real_sel].filename, art_stem, sizeof(art_stem));
+                            if (PS2Art_FindCached(Settings.savepath, path, art_stem, art_cached_path, sizeof(art_cached_path))) {
+                                if (PS2Art_LoadImageFile(gsGlobal, art_cached_path)) {
+                                    art_has_cached = 1;
+                                    strcpy(art_status, "Cached");
+                                }
+                                else {
+                                    PS2Art_ClearImage();
+                                    strcpy(art_status, "Bad Art File");
+                                }
+                            }
+                            else {
+                                PS2Art_ClearImage();
+                                if (Settings.art_autofetch) {
+                                    strcpy(art_status, "No Art");
+                                    art_arm_debounce();
+                                }
+                                else {
+                                    strcpy(art_status, "Auto Off");
+                                }
+                            }
+                        }
+                        else {
+                            PS2Art_ClearImage();
+                            strcpy(art_status, FileEntry[real_sel].dircheck ? "Folder" : "");
+                        }
+                    }
+                    else {
+                        PS2Art_ClearImage();
+                        strcpy(art_status, "No Match");
+                    }
+                }
+
+                draw_browser_frame(FileEntry, vis_idx, vis_n, vis_first_file,
+                                   selection, eff_max, menu_id,
+                                   menu_x1, menu_y1, menu_x2, menu_y2, text_line,
+                                   &list_offset, art_status, search_query);
+                art_needs_redraw = 0;
+            }
+            else if (menu_id == 0 && drawn_screen >= 2 && art_stem[0]) {
+                int do_fetch = 0;
+                int force_retry = 0;
+
+                if (art_fetch_req) {
+                    art_fetch_req = 0;
+                    art_cancel_debounce();
+                    do_fetch = 1;
+                    force_retry = 1;
+                }
+                else if (g_art_alarm_fired && Settings.art_autofetch && !art_has_cached) {
+                    g_art_alarm_fired = 0;
+                    do_fetch = 1;
+                    force_retry = 0;
+                }
+
+                if (do_fetch) {
+                    char fetched_path[1280];
+                    strcpy(art_status, "Fetching...");
+                    draw_browser_frame(FileEntry, vis_idx, vis_n, vis_first_file,
+                                       selection, eff_max, menu_id,
+                                       menu_x1, menu_y1, menu_x2, menu_y2, text_line,
+                                       &list_offset, art_status, search_query);
+
+                    if (PS2NetArt_FetchArt(art_stem, Settings.savepath,
+                                           fetched_path, sizeof(fetched_path),
+                                           art_status, sizeof(art_status),
+                                           force_retry)) {
+                        if (PS2Art_LoadImageFile(gsGlobal, fetched_path)) {
+                            art_has_cached = 1;
+                        }
+                        else {
+                            PS2Art_ClearImage();
+                            strcpy(art_status, "Decode Err");
+                        }
+                    }
+                    art_needs_redraw = 1;
+                }
+
+                if (art_needs_redraw) {
+                    draw_browser_frame(FileEntry, vis_idx, vis_n, vis_first_file,
+                                       selection, eff_max, menu_id,
+                                       menu_x1, menu_y1, menu_x2, menu_y2, text_line,
+                                       &list_offset, art_status, search_query);
+                    art_needs_redraw = 0;
+                }
+            }
+            else {
+                art_fetch_req = 0;
+            }
         }
 
         // Post list directory options
@@ -886,6 +1260,7 @@ char* Browser(int files_too, int menu_id)
         if (oldselect == -2) { // Clean up my memory usage and exit to elf
             art_cancel_debounce();
             PS2NetArt_Shutdown();
+            free(vis_idx);
             free(FileEntry);
             RunLoaderElf(Settings.elfpath, ""); // Modify function to support hdd0:/partition/etc. paths
         }
@@ -893,62 +1268,70 @@ char* Browser(int files_too, int menu_id)
         oldselect = selection;
 
         if (selected) {
-            if (!strcmp(FileEntry[selection].filename, "..")) {
-                // If path is in partition root AND current partition number is not needed
-                if (!strcmp(path, "pfs0:/") || !strcmp(path, "pfs1:/") || !strcmp(path, "pfs2:/")) {
-                    if (part_num != needed_path[0] || needed_path[1]) {
-                        unmountPartition(part_num);
-                        mpartitions[part_num][0] = 0;
-                        strcpy(path, "hdd0:/");
+            if (vis_n == 0 || selection < 0 || selection >= vis_n) {
+                selected = 0;
+            }
+            else {
+                int real_sel = vis_idx[selection];
+                if (!strcmp(FileEntry[real_sel].filename, "..")) {
+                    // If path is in partition root AND current partition number is not needed
+                    if (!strcmp(path, "pfs0:/") || !strcmp(path, "pfs1:/") || !strcmp(path, "pfs2:/")) {
+                        if (part_num != needed_path[0] || needed_path[1]) {
+                            unmountPartition(part_num);
+                            mpartitions[part_num][0] = 0;
+                            strcpy(path, "hdd0:/");
+                        }
+                        else {
+                            strcpy(path, "hdd0:/");
+                        }
                     }
                     else {
-                        strcpy(path, "hdd0:/");
+                        strcpy(path, browseup(path));
+                    }
+                    if (h != 0)
+                        h = h - 1;
+                    selection = history[h];
+                    oldselect = selection + 1;
+                    selected = 0;
+                }
+                else if (FileEntry[real_sel].dircheck) { // If directory
+                    if (strchr(path, '/') == NULL) { // "path" is the value
+                        strcpy(path, FileEntry[real_sel].filename); // Copy device:/ to path
+                        history[h] = real_sel;
+                        h = h + 1;
+                        selection = 0;
+                        selected = 0;
+                    }
+                    else {
+                        sprintf(path, "%s%s/", path, FileEntry[real_sel].filename);
+                        history[h] = real_sel;
+                        h = h + 1;
+                        selection = 0;
+                        printf("path is %s\n", path);
+                        selected = 0;
                     }
                 }
-                else {
-                    strcpy(path, browseup(path));
-                }
-                if (h != 0)
-                    h = h - 1;
-                selection = history[h];
-                oldselect = selection + 1;
-                selected = 0;
-            }
-            else if (FileEntry[selection].dircheck) { // If directory
-                if (strchr(path, '/') == NULL) { // "path" is the value
-                    strcpy(path, FileEntry[selection].filename); // Copy device:/ to path
-                    history[h] = selection;
-                    h = h + 1;
-                    selection = 0;
+                else if (!FileEntry[real_sel].dircheck) { // If file
+                    first_file_index = FILEENTRY_SIZE;
+                    sprintf(path, "%s%s", path, FileEntry[real_sel].filename);
+                    printf("rompath = %s\n", path);
+                    history[h] = real_sel;
                     selected = 0;
+                    free(vis_idx);
+                    free(FileEntry);
+                    if (!strncmp(path, "pfs", 3) && menu_id)
+                        needed_path[0] = part_num; // part_num is -1 if not having browsed hdd
+                    art_cancel_debounce();
+                    return (char *)path;
                 }
-                else {
-                    sprintf(path, "%s%s/", path, FileEntry[selection].filename);
-                    history[h] = selection;
-                    h = h + 1;
-                    selection = 0;
-                    printf("path is %s\n", path);
-                    selected = 0;
-                }
-            }
-            else if (!FileEntry[selection].dircheck) { // If file
-                first_file_index = FILEENTRY_SIZE;
-                sprintf(path, "%s%s", path, FileEntry[selection].filename);
-                printf("rompath = %s\n", path);
-                history[h] = selection;
-                selected = 0;
-                //free(FileEntry);
-                if (!strncmp(path, "pfs", 3) && menu_id)
-                    needed_path[0] = part_num; // part_num is -1 if not having browsed hdd
-                art_cancel_debounce();
-                return (char *)path;
             }
         } // End if file selected
         if (selected_dir) {
             if (!strncmp(path, "pfs", 3) && menu_id)
                 needed_path[1] = part_num;
             if (strcmp(path, "hdd0:/")) {
-                //free(FileEntry);
+                free(vis_idx);
+                free(FileEntry);
                 art_cancel_debounce();
                 return (char *)path;
             }
