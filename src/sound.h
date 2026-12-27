@@ -64,6 +64,8 @@ void FASTAPASS(1) FCEU_SoundCPUHook(int);
 #ifdef __PS2__
 void FCEUSND_ConsumeRumbleEvents(unsigned int *noise_heavy,
                                  unsigned int *noise_light,
+                                 unsigned int *noise_sig,
+                                 unsigned int *noise_swept,
                                  unsigned int *dmc_hit,
-                                 unsigned int *tri_drop);
+                                 unsigned int *dmc_sig);
 #endif

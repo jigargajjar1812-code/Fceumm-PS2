@@ -36,9 +36,26 @@ static int btn_rumble_timer[4] = { 0 };
 
 /* Shared NES APU game-SFX rumble state */
 static int game_small_timer = 0;
+static int game_small_cooldown = 0;
 static int game_large_timer = 0;
 static int game_large_power = 0;
+static int game_large_cooldown = 0;
+static int game_large_active_streak = 0;
 static unsigned int noise_baseline = 0;
+static unsigned int rumble_frame = 0;
+
+/* Ring buffers tracking recent Noise & DMC signatures so steady music beats
+   (which repeat the same period/length or sample address) are suppressed. */
+#define RUMBLE_HIST_SIZE 6
+typedef struct {
+    unsigned int sig;
+    unsigned int frame;
+} RumbleHist;
+
+static RumbleHist noise_hist[RUMBLE_HIST_SIZE];
+static int noise_hist_idx = 0;
+static RumbleHist dmc_hist[RUMBLE_HIST_SIZE];
+static int dmc_hist_idx = 0;
 
 u8 exitgame = 0;
 u8 fdsswap = 0;
@@ -136,12 +153,49 @@ static void resetRumbleState(void)
 {
     int i;
     game_small_timer = 0;
+    game_small_cooldown = 0;
     game_large_timer = 0;
     game_large_power = 0;
+    game_large_cooldown = 0;
+    game_large_active_streak = 0;
     noise_baseline = 0;
+    rumble_frame = 0;
+    noise_hist_idx = 0;
+    dmc_hist_idx = 0;
+    for (i = 0; i < RUMBLE_HIST_SIZE; i++) {
+        noise_hist[i].sig = 0;
+        noise_hist[i].frame = 0;
+        dmc_hist[i].sig = 0;
+        dmc_hist[i].frame = 0;
+    }
     for (i = 0; i < 4; i++) {
         btn_rumble_timer[i] = 0;
     }
+}
+
+static int checkAndRecordSig(RumbleHist *hist, int *idx, unsigned int sig, unsigned int now,
+                             unsigned int min_gap, unsigned int max_gap)
+{
+    int i;
+    int is_repeat = 0;
+
+    if (sig == 0)
+        return 0;
+
+    for (i = 0; i < RUMBLE_HIST_SIZE; i++) {
+        if (hist[i].sig == sig) {
+            unsigned int delta = now - hist[i].frame;
+            if (delta >= min_gap && delta <= max_gap) {
+                is_repeat = 1;
+                break;
+            }
+        }
+    }
+
+    hist[*idx].sig = sig;
+    hist[*idx].frame = now;
+    *idx = (*idx + 1) % RUMBLE_HIST_SIZE;
+    return is_repeat;
 }
 
 void Stop_PS2Rumble()
@@ -180,24 +234,48 @@ static void updateGameRumble(void)
 {
     unsigned int noise_heavy = 0;
     unsigned int noise_light = 0;
+    unsigned int noise_sig = 0;
+    unsigned int noise_swept = 0;
     unsigned int dmc_hit = 0;
-    unsigned int tri_drop = 0;
+    unsigned int dmc_sig = 0;
     unsigned int threshold;
+    int noise_repeat = 0;
+    int dmc_repeat = 0;
 
-    FCEUSND_ConsumeRumbleEvents(&noise_heavy, &noise_light, &dmc_hit, &tri_drop);
+    FCEUSND_ConsumeRumbleEvents(&noise_heavy, &noise_light, &noise_sig,
+                                &noise_swept, &dmc_hit, &dmc_sig);
 
     /* If game SFX vibration is disabled, just keep state drained and reset. */
     if (Settings.vibration != 1 && Settings.vibration != 3) {
         game_small_timer = 0;
+        game_small_cooldown = 0;
         game_large_timer = 0;
         game_large_power = 0;
+        game_large_cooldown = 0;
+        game_large_active_streak = 0;
         noise_baseline = 0;
         return;
     }
 
-    /* Update adaptive noise baseline so steady background percussion fades
-       out while sudden explosions/gunfire break through cleanly. */
-    threshold = noise_baseline + 32;
+    rumble_frame++;
+
+    if (game_small_cooldown > 0)
+        game_small_cooldown--;
+    if (game_large_cooldown > 0)
+        game_large_cooldown--;
+
+    /* Check repeating percussion / music sample patterns */
+    if (noise_heavy > 0 || noise_light > 0) {
+        noise_repeat = checkAndRecordSig(noise_hist, &noise_hist_idx, noise_sig,
+                                         rumble_frame, 4, 45);
+    }
+    if (dmc_hit > 0) {
+        dmc_repeat = checkAndRecordSig(dmc_hist, &dmc_hist_idx, dmc_sig,
+                                       rumble_frame, 4, 55);
+    }
+
+    /* Adaptive noise baseline rejects steady loud tracks; no bypass! */
+    threshold = noise_baseline + 48;
     if (noise_heavy > 0 || noise_light > 0) {
         unsigned int peak_noise = (noise_heavy > noise_light) ? noise_heavy : noise_light;
         noise_baseline = (noise_baseline * 7 + peak_noise) >> 3;
@@ -205,35 +283,34 @@ static void updateGameRumble(void)
         noise_baseline = (noise_baseline * 7) >> 3;
     }
 
-    /* Heavy low-frequency noise: explosions, crashes, thunder */
-    if (noise_heavy >= 110 && (noise_heavy >= threshold || noise_heavy >= 195)) {
+    /* Heavy low-frequency noise: explosions, crashes, thunder.
+       Swept noise bypasses repetition filter (classic explosion SFX),
+       otherwise must not be a repeating drum beat and must spike over baseline. */
+    if (game_large_cooldown == 0 && noise_heavy >= 150 &&
+        (noise_swept || (!noise_repeat && noise_heavy >= threshold))) {
         int power = (int)noise_heavy;
-        int dur = 6 + (power >> 5); /* 9..13 frames */
+        int dur = noise_swept ? 7 : 5;
         if (power >= game_large_power) {
             game_large_power = power;
             if (dur > game_large_timer)
                 game_large_timer = dur;
         }
-        if (power >= 185 && game_small_timer < 3)
-            game_small_timer = 3;
+        if (game_small_cooldown == 0 && power >= 195 && game_small_timer < 2)
+            game_small_timer = 2;
     }
 
-    /* Crisp mid/high-frequency noise: shots, hits, slashes, brick breaks */
-    if (noise_light >= 120 && noise_light >= threshold) {
-        int dur = (noise_light >= 200) ? 4 : 2;
+    /* Crisp mid-frequency noise: loud gunfire, brick breaks, strong hits */
+    if (game_small_cooldown == 0 && noise_light >= 175 &&
+        !noise_repeat && noise_light >= threshold) {
+        int dur = (noise_light >= 220) ? 3 : 2;
         if (dur > game_small_timer)
             game_small_timer = dur;
-        if (noise_light >= 190 && game_large_power < 130) {
-            game_large_power = 130;
-            if (game_large_timer < 4)
-                game_large_timer = 4;
-        }
     }
 
-    /* DPCM samples / direct DAC jumps: punches, big impacts, boss booms */
-    if (dmc_hit >= 115) {
+    /* Non-repeating large DMC samples: punches, thunder, boss booms */
+    if (game_large_cooldown == 0 && dmc_hit >= 150 && !dmc_repeat) {
         int power = (int)dmc_hit;
-        int dur = 5 + (power >> 5); /* 8..12 frames */
+        int dur = (power >= 210) ? 6 : 4;
         if (power >= game_large_power) {
             game_large_power = power;
             if (dur > game_large_timer)
@@ -241,24 +318,33 @@ static void updateGameRumble(void)
         }
     }
 
-    /* Deep triangle bass drops/stomps (only if nothing stronger is active) */
-    if (tri_drop >= 140 && game_large_timer == 0) {
-        game_large_power = (int)tri_drop;
-        game_large_timer = 4;
+    /* Advance small motor timer with clean cooldown after stop */
+    if (game_small_timer > 0) {
+        game_small_timer--;
+        if (game_small_timer == 0)
+            game_small_cooldown = 7;
     }
 
-    /* Decay active rumble timers each frame for natural tapering */
-    if (game_small_timer > 0)
-        game_small_timer--;
-
+    /* Advance large motor timer with sharp taper, cooldown, and hard cap */
     if (game_large_timer > 0) {
+        game_large_active_streak++;
         game_large_timer--;
-        if (game_large_timer == 0) {
+        if (game_large_active_streak >= 16) {
+            /* Safety cap: force a clean pause so looping SFX cannot buzz forever */
+            game_large_timer = 0;
             game_large_power = 0;
+            game_large_cooldown = 16;
+            game_large_active_streak = 0;
+        } else if (game_large_timer == 0) {
+            game_large_power = 0;
+            game_large_cooldown = 12;
+            game_large_active_streak = 0;
         } else {
-            /* Gentle taper during tail frames */
-            game_large_power = (game_large_power * 15) >> 4;
+            /* Crisp exponential taper */
+            game_large_power = (game_large_power * 3) >> 2;
         }
+    } else {
+        game_large_active_streak = 0;
     }
 }
 
@@ -557,11 +643,10 @@ static unsigned char Get_PS2Input(int mport)
 
             if (Settings.vibration == 2 || Settings.vibration == 3) {
                 if (btn_fired) {
-                    btn_rumble_timer[mport] = 3; // crisp ~3-frame pulse
+                    btn_rumble_timer[mport] = 2; // crisp 2-frame tap
                 }
                 if (btn_rumble_timer[mport] > 0) {
                     small_out = 1;
-                    large_out = scaleRumbleLarge(105);
                     btn_rumble_timer[mport]--;
                 }
             } else {
