@@ -8,6 +8,8 @@ $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Add-Type -AssemblyName System.Drawing
 
+Write-Host "=== FCEUmm-PS2 Box Art Downloader v3 ===" -ForegroundColor Cyan
+
 $BaseUrls = @(
     "https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Nintendo_Entertainment_System/master/Named_Boxarts/",
     "https://thumbnails.libretro.com/Nintendo%20-%20Nintendo%20Entertainment%20System/Named_Boxarts/"
@@ -16,50 +18,8 @@ $RomExts = @(".nes", ".zip", ".fds", ".unf", ".unif")
 
 function Encode-FileName([string]$name) {
     $enc = [Uri]::EscapeDataString($name)
-    # Keep safe punctuation readable like GitHub/Apache expect
     $enc = $enc.Replace("%28", "(").Replace("%29", ")").Replace("%27", "'").Replace("%2C", ",").Replace("%21", "!").Replace("%2D", "-").Replace("%2E", ".").Replace("%5F", "_")
     return $enc
-}
-
-function Get-Candidates([string]$stem) {
-    $list = New-Object System.Collections.Generic.List[string]
-    $raw = $stem.Trim()
-    $items = @($raw)
-
-    # Replace libretro forbidden chars with underscore
-    $items += (($raw -replace '[&*/:`<>?\\|"]', '_').Trim())
-
-    # Strip [!] / [h1] / [p1] etc.
-    $noBrackets = ($raw -replace '\s*\[[^\]]*\]', '').Trim()
-    $items += $noBrackets
-    $items += (($noBrackets -replace '[&*/:`<>?\\|"]', '_').Trim())
-
-    # Strip (Rev 1) / (Unl) / (Beta) etc.
-    $noRev = ($noBrackets -replace '\s*\((Rev|Beta|Proto|Sample|Virtual Console|Switch Online|Unl|Alt)[^)]*\)', '').Trim()
-    $items += $noRev
-
-    # CamelCase space split (e.g. BattleCity -> Battle City)
-    $spaced = ($noBrackets -creplace '([a-z])([A-Z])', '$1 $2').Trim()
-    if ($spaced -ne $noBrackets) {
-        $items += $spaced
-    }
-
-    # Try alternate regions with base title
-    $baseTitle = (($noBrackets -replace '\s*\([^)]*\)', '').Trim() -replace '[&*/:`<>?\\|"]', '_').Trim()
-    if ($baseTitle) {
-        foreach ($region in @("(USA)", "(USA, Europe)", "(World)", "(Europe)", "(Japan)", "(Japan, USA)")) {
-            $items += "$baseTitle $region"
-        }
-        $items += $baseTitle
-    }
-
-    foreach ($it in $items) {
-        $clean = $it.Trim()
-        if ($clean -and -not $list.Contains($clean)) {
-            $list.Add($clean)
-        }
-    }
-    return ,$list
 }
 
 function Save-ResizedJpeg([byte[]]$bytes, [string]$outPath) {
@@ -114,7 +74,6 @@ function Save-ResizedJpeg([byte[]]$bytes, [string]$outPath) {
 
 if (-not (Test-Path -LiteralPath $RomsDir)) {
     Write-Host "ERROR: ROM folder not found: $RomsDir" -ForegroundColor Red
-    Write-Host "Check your USB drive letter and ROM folder name." -ForegroundColor Yellow
     exit 1
 }
 
@@ -123,9 +82,9 @@ if (-not (Test-Path -LiteralPath $ArtDir)) {
 }
 
 $wc = New-Object System.Net.WebClient
-$wc.Headers.Add("User-Agent", "FCEUmm-PS2-WinArtFetcher/1.1")
+$wc.Headers.Add("User-Agent", "FCEUmm-PS2-WinArtFetcher/3.0")
 
-# Pick the first reachable art source
+# Pick first reachable box art source
 $ActiveBase = $null
 foreach ($b in $BaseUrls) {
     $testUrl = $b + (Encode-FileName "Balloon Fight (USA).png")
@@ -133,7 +92,7 @@ foreach ($b in $BaseUrls) {
         $tbytes = $wc.DownloadData($testUrl)
         if ($tbytes.Length -gt 1000) {
             $ActiveBase = $b
-            Write-Host "Connected to art source OK!" -ForegroundColor Green
+            Write-Host "Source OK: $b ($($tbytes.Length) bytes test)" -ForegroundColor Green
             break
         }
     } catch {
@@ -142,7 +101,7 @@ foreach ($b in $BaseUrls) {
 }
 
 if (-not $ActiveBase) {
-    Write-Host "ERROR: Could not reach any box art server. Check your PC internet connection." -ForegroundColor Red
+    Write-Host "ERROR: Could not reach any box art server." -ForegroundColor Red
     $wc.Dispose()
     exit 1
 }
@@ -173,8 +132,40 @@ foreach ($file in $files) {
         continue
     }
 
+    # Build candidate names inline (avoids PowerShell array/List return wrapping bugs)
+    $raw = $stem.Trim()
+    $noBrackets = ($raw -replace '\s*\[[^\]]*\]', '').Trim()
+    $noRev = ($noBrackets -replace '\s*\((Rev|Beta|Proto|Sample|Virtual Console|Switch Online|Unl|Alt)[^)]*\)', '').Trim()
+    $spaced = ($noBrackets -creplace '([a-z])([A-Z])', '$1 $2').Trim()
+    $baseTitle = (($noBrackets -replace '\s*\([^)]*\)', '').Trim() -replace '[&*/:`<>?\\|"]', '_').Trim()
+
+    $tryItems = @(
+        $raw,
+        (($raw -replace '[&*/:`<>?\\|"]', '_').Trim()),
+        $noBrackets,
+        (($noBrackets -replace '[&*/:`<>?\\|"]', '_').Trim()),
+        $noRev,
+        $spaced,
+        "$baseTitle (USA)",
+        "$baseTitle (USA, Europe)",
+        "$baseTitle (World)",
+        "$baseTitle (Europe)",
+        "$baseTitle (Japan)",
+        "$baseTitle (Japan, USA)",
+        $baseTitle
+    )
+
+    $cands = New-Object System.Collections.Generic.List[string]
+    foreach ($it in $tryItems) {
+        if ($it) {
+            $clean = $it.Trim()
+            if ($clean -and -not $cands.Contains($clean)) {
+                $cands.Add($clean)
+            }
+        }
+    }
+
     $found = $false
-    $cands = Get-Candidates $stem
     foreach ($cand in $cands) {
         $url = $ActiveBase + (Encode-FileName "$cand.png")
         try {
