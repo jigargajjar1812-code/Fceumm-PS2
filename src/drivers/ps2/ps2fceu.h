@@ -27,6 +27,8 @@ typedef struct {
     int current_palette;
     u8 vibration;
     u8 vibration_strength;
+    u8 art_autofetch;
+    char art_server_url[256];
 } vars;
 
 typedef struct {

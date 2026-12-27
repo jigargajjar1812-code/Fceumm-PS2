@@ -200,11 +200,19 @@ void Load_Global_CNF(char *CNF_path_p)
         else if (!strcmp(name, "Palette"))          { Settings.current_palette  = atoi(value); }
         else if (!strcmp(name, "Vibration")) {
             int v = atoi(value);
-            Settings.vibration = (v >= 0 && v <= 3) ? (u8)v : 1;
+            Settings.vibration = (v == 0 || v == 1) ? (u8)v : 2;
         }
         else if (!strcmp(name, "VibrationStrength")) {
             int v = atoi(value);
             Settings.vibration_strength = (v >= 0 && v <= 2) ? (u8)v : 1;
+        }
+        else if (!strcmp(name, "ArtAutoFetch")) {
+            int v = atoi(value);
+            Settings.art_autofetch = (v != 0) ? 1 : 0;
+        }
+        else if (!strcmp(name, "ArtServerURL")) {
+            strncpy(Settings.art_server_url, value, sizeof(Settings.art_server_url) - 1);
+            Settings.art_server_url[sizeof(Settings.art_server_url) - 1] = '\0';
         }
         else if (!strcmp(name, "Elfpath"))          { strcpy(Settings.elfpath,  value); }
         else if (!strcmp(name, "Savepath"))         { strcpy(Settings.savepath, value); }
@@ -481,6 +489,8 @@ void Save_Global_CNF(char *CNF_path_p)
         "Palette         = %d\r\n"
         "Vibration       = %d\r\n"
         "VibrationStrength = %d\r\n"
+        "ArtAutoFetch    = %d\r\n"
+        "ArtServerURL    = %s\r\n"
         "Elfpath         = %s\r\n"
         "Savepath        = %s\r\n"
         "Skinpath        = %s\r\n"
@@ -548,6 +558,8 @@ void Save_Global_CNF(char *CNF_path_p)
         Settings.current_palette,
         Settings.vibration,
         Settings.vibration_strength,
+        Settings.art_autofetch,
+        Settings.art_server_url,
         temp1,
         temp2,
         Settings.skinpath,
@@ -662,8 +674,10 @@ void Default_Global_CNF()
     Settings.input_4p_adaptor = 0; // False
     Settings.autofire_pattern = 0; // 0 - 1-on, 1-off
     Settings.current_palette  = 0; // 0 - Default
-    Settings.vibration          = 1; // 0 - Off, 1 - Game SFX, 2 - Buttons, 3 - Both
+    Settings.vibration          = 2; // 0 - Off, 1 - Tap Only, 2 - Tap + Hold
     Settings.vibration_strength = 1; // 0 - Low, 1 - Medium, 2 - High
+    Settings.art_autofetch      = 1; // 0 - Off, 1 - On
+    strcpy(Settings.art_server_url, "http://192.168.1.100:8080/nes/");
     strcpy(Settings.elfpath,  "mc0:/BOOT/BOOT.ELF");
     strcpy(Settings.savepath, "mc0:/FCEUMM/");
     apply_savepath();

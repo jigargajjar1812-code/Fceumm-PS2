@@ -30,7 +30,7 @@ EE_LDFLAGS = -L$(GSKIT)/lib
 
 EE_INCS = -I$(PS2SDK)/ee/include -I$(PS2SDK)/sbv/include -I$(PS2SDK)/ports/include \
 	-I$(GSKIT)/include -I$(GSKIT)/ee/dma/include -I$(GSKIT)/ee/gs/include -I$(GSKIT)/ee/toolkit/include
-EE_LIBS = -lgskit_toolkit -lgskit -ldmakit -ljpeg -lpng -lz -lm -lfileXio -lhdd -lmc -lpadx -lc -lmtap -laudsrv -lpoweroff -lpatches -ldebug
+EE_LIBS = -lgskit_toolkit -lgskit -ldmakit -ljpeg -lpng -lz -lm -lfileXio -lhdd -lmc -lpadx -lc -lmtap -laudsrv -lpoweroff -lpatches -ldebug -lps2ip -lnetman
 
 ifeq ($(CDSUPPORT),1)
 	EE_INCS += -Ilibcdvd/ee
@@ -62,10 +62,10 @@ DRIVER_OBJS += iomanX_irx.o fileXio_irx.o ps2dev9_irx.o \
 ifeq ($(CDSUPPORT),1)	
 	DRIVER_OBJS  += cdvd_irx.o
 endif
-DRIVER_OBJS += freesio2_irx.o mcman_irx.o mcserv_irx.o freemtap_irx.o freepad_irx.o
+DRIVER_OBJS += freesio2_irx.o mcman_irx.o mcserv_irx.o freemtap_irx.o freepad_irx.o netman_irx.o smap_irx.o
 DRIVER_OBJS := $(DRIVER_OBJS:%=$(PS2_DIR)/irx/%)
 DRIVER_OBJS += $(PS2_DIR)/SMS_Utils.o
-DRIVER_CFLAGS := -D_EE -DSOUND_ON -O2 -G0 -Wall $(PLATFORM_DEFINES)
+DRIVER_CFLAGS := -D_EE -DSOUND_ON -DPS2IP_DNS -O2 -G0 -Wall $(PLATFORM_DEFINES)
 #DRIVER_CFLAGS := -D_EE -O2 -G0 -Wall $(PLATFORM_DEFINES)
 ifeq ($(CDSUPPORT),1)
 	DRIVER_CFLAGS += -DCDSUPPORT
@@ -136,6 +136,12 @@ $(PS2_DIR)/irx/usbd_irx.c:
 
 $(PS2_DIR)/irx/usbhdfsd_irx.c:
 	bin2c $(IRX_DIR)/usbhdfsd.irx $(PS2_DIR)/irx/usbhdfsd_irx.c usbhdfsd_irx
+
+$(PS2_DIR)/irx/netman_irx.c:
+	bin2c $(IRX_DIR)/netman.irx $(PS2_DIR)/irx/netman_irx.c netman_irx
+
+$(PS2_DIR)/irx/smap_irx.c:
+	bin2c $(IRX_DIR)/smap.irx $(PS2_DIR)/irx/smap_irx.c smap_irx
 
 ifeq ($(CDSUPPORT),1)
 $(PS2_DIR)/irx/cdvd_irx.c:

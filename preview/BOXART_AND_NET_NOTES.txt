@@ -1,0 +1,49 @@
+FCEUmm-PS2 Preview v0.4.7 - Box Art Panel + Auto Network Fetch
+==============================================================
+
+Which ELF to run?
+- Run fceu-packed.elf (recommended, smaller & faster to load on PS2).
+- fceu.elf is the unpacked stripped ELF fallback.
+
+What changed in this preview:
+1. Clean booting baseline
+   - Restored main.c to clean ed1970d (removed the embedded background tests
+     from v0.4.5/v0.4.6 that caused a black screen on boot).
+   - Retained v0.4.4 clean pure A/B tap & long-press vibration (Off / Tap Only
+     / Tap + Hold) with zero audio/PPU rumble hooks.
+
+2. ROM Browser Box Art Panel (right side of browser)
+   - Shows cached .jpg or .png cover art inside a framed preview panel.
+   - Single reusable 256x256 GS VRAM slot (top 256 KB at 0x3C0000) so scrolling
+     through large ROM folders never leaks VRAM or collides with framebuffers.
+   - Row-by-row PNG decoder (libpng) and file-based JPEG decoder (jpgOpenFILE,
+     not jpgOpenRAW).
+   - Local search order for <rom_stem>:
+       1) <Savepath>/art/<rom_stem>.jpg|.png
+       2) <rom_dir>/art/<rom_stem>.jpg|.png
+       3) <rom_dir>/<rom_stem>.jpg|.png
+   - Shows "NO ART", live status text, and "R1: Fetch" hint when missing.
+
+3. Automatic Network Box Art Fetch (lazy init)
+   - Ethernet (netman.irx + smap.irx + lwIP DHCP/DNS) initializes ONLY when
+     an auto-fetch or manual R1 fetch runs -- never blocks boot when offline.
+   - Auto-fetches after pausing ~400 ms on a ROM without cached art when
+     ArtAutoFetch = 1.
+   - Press R1 in the ROM browser to manually fetch/retry immediately.
+   - Saves fetched art to <Savepath>/art/<rom_stem>.jpg (or .png).
+
+How to pull art automatically (PS2 HTTP -> HTTPS Proxy):
+- PS2SDK / GCC 3.2.3 has no TLS/HTTPS library, so the PS2 fetches plain HTTP
+  over your LAN.
+- On any PC, Mac, Linux box, Raspberry Pi, or Android Termux on the same LAN:
+      python3 tools/art_proxy.py
+  (Optional: `pip install pillow` to auto-resize to crisp 256x256 JPEGs.)
+- The proxy prints your LAN IP. Put it in FCEUltra.cnf (e.g. mc0:/FCEUMM/FCEUltra.cnf):
+      ArtAutoFetch = 1
+      ArtServerURL = http://YOUR-PC-IP:8080/nes/
+- When you pause on a ROM (or press R1), the PS2 asks the proxy, which fetches
+  official NES box art over HTTPS from thumbnails.libretro.com, caches it, and
+  returns it to the PS2.
+
+Note: Direct http:// servers also work without the proxy if they serve
+<ArtServerURL>/<rom_stem>.jpg or .png (<= 512 KB).

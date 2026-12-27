@@ -16,7 +16,10 @@
 #include "cd/cd.h"
 #endif
 
+#include <kernel.h>
 #include "ps2fceu.h"
+#include "ps2art.h"
+#include "ps2net_art.h"
 
 
 extern vars Settings;
@@ -37,6 +40,7 @@ static struct padButtonStatus buttons[2];
 int oldselect = -1;
 s8 selected = 0;
 u8 selected_dir = 0;
+static u8 art_fetch_req = 0;
 extern int FONT_HEIGHT;
 extern int FONT_WIDTH;
 char path[4096] = "path";
@@ -139,6 +143,9 @@ int RomBrowserInput(int files_too, int inside_menu)
         }
         if ((new_pad[0] & PAD_START) && inside_menu && !files_too) {
             selected_dir = 1;
+        }
+        if ((new_pad[0] & PAD_R1) && !inside_menu) {
+            art_fetch_req = 1;
         }
     }
   return ret[1];
@@ -500,9 +507,123 @@ int mountPartition(char *name)
     }
 }
 
-char* Browser(int files_too, int menu_id)
+static volatile int g_art_alarm_fired = 0;
+static int g_art_alarm_gen = 0;
+static volatile int g_art_alarm_cur_gen = 0;
+static s32 g_art_alarm_id = -1;
+
+static void art_debounce_cb(s32 alarm_id, u16 time, void *common)
+{
+    int gen = *(int *)common;
+    (void)alarm_id;
+    (void)time;
+    if (gen == g_art_alarm_cur_gen) {
+        g_art_alarm_fired = 1;
+        g_art_alarm_id = -1;
+    }
+}
+
+static void art_cancel_debounce(void)
+{
+    g_art_alarm_cur_gen++;
+    g_art_alarm_fired = 0;
+    if (g_art_alarm_id >= 0) {
+        ReleaseAlarm(g_art_alarm_id);
+        g_art_alarm_id = -1;
+    }
+}
+
+static void art_arm_debounce(void)
+{
+    u16 ticks;
+    art_cancel_debounce();
+    g_art_alarm_gen = g_art_alarm_cur_gen;
+    /* ~400ms pause before auto-fetching missing box art */
+    ticks = (u16)(400 * ((Settings.display == 2) ? 31 : 16));
+    g_art_alarm_id = SetAlarm(ticks, art_debounce_cb, &g_art_alarm_gen);
+}
+
+static void draw_browser_frame(entries *FileEntry,
+                               int n,
+                               int selection,
+                               int max_item,
+                               int menu_id,
+                               int menu_x1,
+                               int menu_y1,
+                               int menu_x2,
+                               int menu_y2,
+                               int text_line,
+                               int *list_offset_p,
+                               const char *art_status)
 {
     int i;
+    int list_offset;
+    int art_x1 = menu_x2 - 206;
+    int art_y1 = text_line;
+    int art_x2 = menu_x2 - 10;
+    int art_y2 = menu_y2 - 10;
+    int max_name_chars = 63;
+
+    if (menu_id == 0) {
+        int list_right = art_x1 - 8;
+        int avail_px = list_right - (menu_x1 + 10 + FONT_WIDTH * 2);
+        if (avail_px > FONT_WIDTH)
+            max_name_chars = avail_px / FONT_WIDTH;
+        if (max_name_chars > 63)
+            max_name_chars = 63;
+    }
+
+    gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x00, 0x00));
+    browser_primitive("FCEUltra PS2 B0.93 [x.3.3]", "Browser", &BG_TEX, menu_x1, menu_y1, menu_x2, menu_y2);
+
+    list_offset = *list_offset_p;
+    if (selection > max_item) {
+        list_offset = text_line - (selection - max_item) * FONT_HEIGHT;
+    }
+    if (selection <= max_item) {
+        list_offset = text_line;
+    }
+    *list_offset_p = list_offset;
+
+    for (i = 0; i < n; i++) { // Display list
+        char name_buf[64];
+        if (i*16+list_offset >= menu_y2 - FONT_HEIGHT) {
+            continue;
+        }
+        if (i*16+list_offset < text_line) {
+            continue;
+        }
+
+        // Draw folder/file icons
+        if (i < first_file_index) {
+            drawChar(0x11C, menu_x1+10, i*16+list_offset, 4, GS_SETREG_RGBA(96, 96, 0, 0));
+            drawChar(0x11C + 1, menu_x1+10 + FONT_WIDTH, i*16+list_offset, 4, GS_SETREG_RGBA(96, 96, 0, 0));
+        }
+        else {
+            drawChar(0x120, menu_x1+10, i*16+list_offset, 4, GS_SETREG_RGBA(224, 224, 224, 0));
+            drawChar(0x120 + 1, menu_x1+10 + FONT_WIDTH, i*16+list_offset, 4, GS_SETREG_RGBA(224, 224, 224, 0));
+        }
+
+        strzncpy(name_buf, FileEntry[i].displayname, (size_t)max_name_chars);
+        if (i == selection) {
+            printXY(name_buf, menu_x1+10 + FONT_WIDTH*2, i*16+list_offset, 2, FCEUSkin.highlight, 1, 0);
+        }
+        else {
+            printXY(name_buf, menu_x1+10 + FONT_WIDTH*2, i*16+list_offset, 2, FCEUSkin.textcolor, 1, 0);
+        }
+    }
+
+    if (menu_id == 0) {
+        PS2Art_DrawPanel(gsGlobal, art_x1, art_y1, art_x2, art_y2,
+                         art_status, Settings.art_autofetch,
+                         FCEUSkin.frame, FCEUSkin.textcolor, FCEUSkin.highlight);
+    }
+
+    DrawScreen(gsGlobal);
+}
+
+char* Browser(int files_too, int menu_id)
+{
     history[0] = 0;
     int drawn_screen = 0;
     int selection = history[h];
@@ -540,11 +661,25 @@ char* Browser(int files_too, int menu_id)
     char oldpath[2048];
     strcpy(oldpath, "oldpath");
 
+    char art_status[32] = "";
+    char art_stem[128] = "";
+    char art_cached_path[1280] = "";
+    int art_has_cached = 0;
+    int art_needs_redraw = 0;
+    art_fetch_req = 0;
+    art_cancel_debounce();
+    if (menu_id == 0) {
+        PS2Art_MarkVramDirty();
+        PS2Art_ClearImage();
+    }
+
     while (1) { // List loop
         selection += RomBrowserInput(files_too, menu_id);
 
         if (drawn_screen == 1) { // Workaround for screenbuffer limitation in PAL mode
             init_custom_screen();
+            if (menu_id == 0)
+                PS2Art_MarkVramDirty();
             oldselect = -3;
         }
 
@@ -609,6 +744,8 @@ char* Browser(int files_too, int menu_id)
             menu_x2 = gsGlobal->Width  * 0.95;
             menu_y2 = gsGlobal->Height * 0.95;
             text_line = menu_y1 + 40;
+            if (menu_id == 0)
+                PS2Art_MarkVramDirty();
         }
 
         // List files below
@@ -650,44 +787,94 @@ char* Browser(int files_too, int menu_id)
         if (selection > (n-1)) { selection = 0; } //selection-(n-1); }
         if (selection < 0) { selection = (n-1); }
         if (selection != oldselect) {
+            art_cancel_debounce();
+            art_fetch_req = 0;
+            art_has_cached = 0;
+            art_stem[0] = '\0';
+            art_cached_path[0] = '\0';
 
-            gsKit_clear(gsGlobal, GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x00, 0x00));
-            browser_primitive("FCEUltra PS2 B0.93 [x.3.3]", "Browser", &BG_TEX, menu_x1, menu_y1, menu_x2, menu_y2);
-
-            if (selection > max_item) {
-                list_offset = text_line - (selection - max_item) * FONT_HEIGHT;
-            }
-            if (selection <= max_item) {
-                list_offset = text_line;
-            }
-            for (i = 0; i < n; i++) { // Display list
-                if (i*16+list_offset >= menu_y2 - FONT_HEIGHT) {
-                    continue;
-                }
-                if (i*16+list_offset < text_line) {
-                    continue;
-                }
-
-                // Draw folder/file icons
-                if (i < first_file_index) {
-                    drawChar(0x11C, menu_x1+10, i*16+list_offset, 4, GS_SETREG_RGBA(96, 96, 0, 0));
-                    drawChar(0x11C + 1, menu_x1+10 + FONT_WIDTH, i*16+list_offset, 4, GS_SETREG_RGBA(96, 96, 0, 0));
+            if (menu_id == 0 && n > 0 && selection >= 0 && selection < n) {
+                if (!FileEntry[selection].dircheck && PS2Art_IsRomFile(FileEntry[selection].filename)) {
+                    PS2Art_GetRomStem(FileEntry[selection].filename, art_stem, sizeof(art_stem));
+                    if (PS2Art_FindCached(Settings.savepath, path, art_stem, art_cached_path, sizeof(art_cached_path))) {
+                        if (PS2Art_LoadImageFile(gsGlobal, art_cached_path)) {
+                            art_has_cached = 1;
+                            strcpy(art_status, "Cached");
+                        }
+                        else {
+                            PS2Art_ClearImage();
+                            strcpy(art_status, "Bad Art File");
+                        }
+                    }
+                    else {
+                        PS2Art_ClearImage();
+                        if (Settings.art_autofetch) {
+                            strcpy(art_status, "No Art");
+                            art_arm_debounce();
+                        }
+                        else {
+                            strcpy(art_status, "Auto Off");
+                        }
+                    }
                 }
                 else {
-                    drawChar(0x120, menu_x1+10, i*16+list_offset, 4, GS_SETREG_RGBA(224, 224, 224, 0));
-                    drawChar(0x120 + 1, menu_x1+10 + FONT_WIDTH, i*16+list_offset, 4, GS_SETREG_RGBA(224, 224, 224, 0));
-                }
-
-                if (i == selection) {
-                    printXY(FileEntry[i].displayname, menu_x1+10 + FONT_WIDTH*2, i*16+list_offset, 2, FCEUSkin.highlight, 1, 0);
-                }
-                else {
-                    printXY(FileEntry[i].displayname, menu_x1+10 + FONT_WIDTH*2, i*16+list_offset, 2, FCEUSkin.textcolor, 1, 0);
+                    PS2Art_ClearImage();
+                    strcpy(art_status, FileEntry[selection].dircheck ? "Folder" : "");
                 }
             }
 
-            DrawScreen(gsGlobal);
+            draw_browser_frame(FileEntry, n, selection, max_item, menu_id,
+                               menu_x1, menu_y1, menu_x2, menu_y2, text_line,
+                               &list_offset, art_status);
+            art_needs_redraw = 0;
+        }
+        else if (menu_id == 0 && drawn_screen >= 2 && art_stem[0]) {
+            int do_fetch = 0;
+            int force_retry = 0;
 
+            if (art_fetch_req) {
+                art_fetch_req = 0;
+                art_cancel_debounce();
+                do_fetch = 1;
+                force_retry = 1;
+            }
+            else if (g_art_alarm_fired && Settings.art_autofetch && !art_has_cached) {
+                g_art_alarm_fired = 0;
+                do_fetch = 1;
+                force_retry = 0;
+            }
+
+            if (do_fetch) {
+                char fetched_path[1280];
+                strcpy(art_status, "Fetching...");
+                draw_browser_frame(FileEntry, n, selection, max_item, menu_id,
+                                   menu_x1, menu_y1, menu_x2, menu_y2, text_line,
+                                   &list_offset, art_status);
+
+                if (PS2NetArt_FetchArt(art_stem, Settings.savepath,
+                                       fetched_path, sizeof(fetched_path),
+                                       art_status, sizeof(art_status),
+                                       force_retry)) {
+                    if (PS2Art_LoadImageFile(gsGlobal, fetched_path)) {
+                        art_has_cached = 1;
+                    }
+                    else {
+                        PS2Art_ClearImage();
+                        strcpy(art_status, "Decode Err");
+                    }
+                }
+                art_needs_redraw = 1;
+            }
+
+            if (art_needs_redraw) {
+                draw_browser_frame(FileEntry, n, selection, max_item, menu_id,
+                                   menu_x1, menu_y1, menu_x2, menu_y2, text_line,
+                                   &list_offset, art_status);
+                art_needs_redraw = 0;
+            }
+        }
+        else {
+            art_fetch_req = 0;
         }
 
         // Post list directory options
@@ -697,6 +884,8 @@ char* Browser(int files_too, int menu_id)
         }
 
         if (oldselect == -2) { // Clean up my memory usage and exit to elf
+            art_cancel_debounce();
+            PS2NetArt_Shutdown();
             free(FileEntry);
             RunLoaderElf(Settings.elfpath, ""); // Modify function to support hdd0:/partition/etc. paths
         }
@@ -751,6 +940,7 @@ char* Browser(int files_too, int menu_id)
                 //free(FileEntry);
                 if (!strncmp(path, "pfs", 3) && menu_id)
                     needed_path[0] = part_num; // part_num is -1 if not having browsed hdd
+                art_cancel_debounce();
                 return (char *)path;
             }
         } // End if file selected
@@ -759,6 +949,7 @@ char* Browser(int files_too, int menu_id)
                 needed_path[1] = part_num;
             if (strcmp(path, "hdd0:/")) {
                 //free(FileEntry);
+                art_cancel_debounce();
                 return (char *)path;
             }
         }

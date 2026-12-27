@@ -745,9 +745,8 @@ static void padbuttonToStr(u16 button, char button_name[9])
 static const char *vibrationModeStr(u8 mode)
 {
     switch (mode) {
-        case 1: return "Game SFX";
-        case 2: return "Buttons";
-        case 3: return "Both";
+        case 1: return "Tap Only";
+        case 2: return "Tap + Hold";
         case 0:
         default: return "Off";
     }
@@ -882,7 +881,7 @@ static void Ingame_Menu_Controls()
             }
             else if (i == 3) {
                 Settings.vibration++;
-                if (Settings.vibration >= 4) {
+                if (Settings.vibration >= 3) {
                     Settings.vibration = 0;
                 }
                 strcpy(options_state[i], vibrationModeStr(Settings.vibration));

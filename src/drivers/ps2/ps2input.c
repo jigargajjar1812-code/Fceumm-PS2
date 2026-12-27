@@ -9,7 +9,6 @@
 
 #include "../../driver.h"
 #include "../../fceu.h"
-#include "../../sound.h"
 
 #include "ps2fceu.h"
 
@@ -29,33 +28,22 @@ static u8 last_small[4] = { 0 };
 static u8 last_large[4] = { 0 };
 static u8 act_keepalive[4] = { 0 };
 static u8 pad_was_disconn[4] = { 0 };
-static int pad_active_frames[4] = { 0 };
 
-/* Per-player button tactile rumble timers */
-static int btn_rumble_timer[4] = { 0 };
+/* Pure A/B press & long-press tactile rumble state (per player)
+   Mode 0: Off
+   Mode 1: Tap Only (light small-motor click on A/B press edge)
+   Mode 2: Tap + Hold (light click on press + stronger bump after holding >= 15 frames / ~0.25s) */
+#define LONG_PRESS_FRAMES 15
 
-/* Shared NES APU game-SFX rumble state */
-static int game_small_timer = 0;
-static int game_small_cooldown = 0;
-static int game_large_timer = 0;
-static int game_large_power = 0;
-static int game_large_cooldown = 0;
-static int game_large_active_streak = 0;
-static unsigned int noise_baseline = 0;
-static unsigned int rumble_frame = 0;
-
-/* Ring buffers tracking recent Noise & DMC signatures so steady music beats
-   (which repeat the same period/length or sample address) are suppressed. */
-#define RUMBLE_HIST_SIZE 6
-typedef struct {
-    unsigned int sig;
-    unsigned int frame;
-} RumbleHist;
-
-static RumbleHist noise_hist[RUMBLE_HIST_SIZE];
-static int noise_hist_idx = 0;
-static RumbleHist dmc_hist[RUMBLE_HIST_SIZE];
-static int dmc_hist_idx = 0;
+static int btn_tap_timer[4] = { 0 };
+static int btn_tap_cooldown[4] = { 0 };
+static int btn_hold_timer[4] = { 0 };
+static int btn_hold_hold[4] = { 0 };
+static int btn_hold_power[4] = { 0 };
+static int btn_a_held_frames[4] = { 0 };
+static int btn_b_held_frames[4] = { 0 };
+static u8  btn_a_long_fired[4] = { 0 };
+static u8  btn_b_long_fired[4] = { 0 };
 
 u8 exitgame = 0;
 u8 fdsswap = 0;
@@ -77,37 +65,29 @@ static void getPadPortSlot(int mport, u16 *port, u16 *slot)
     }
 }
 
-static u8 scaleRumbleLarge(unsigned int raw)
+static int getTapFrames(void)
 {
-    unsigned int scale;
-    unsigned int min_kick;
-    unsigned int out;
-
-    if (raw == 0)
-        return 0;
-
     switch (Settings.vibration_strength) {
-        case 0: /* Low */
-            scale = 150;
-            min_kick = 64;
-            break;
-        case 2: /* High */
-            scale = 256;
-            min_kick = 100;
-            break;
-        case 1: /* Medium */
-        default:
-            scale = 215;
-            min_kick = 80;
-            break;
+        case 0: return 2; /* Low: crisp light tap (~33ms) */
+        case 2: return 4; /* High: firm tap (~67ms) */
+        case 1:
+        default: return 3; /* Medium: clear light tap (~50ms) */
     }
+}
 
-    out = (raw * scale) >> 8;
-    if (out < min_kick)
-        out = min_kick;
-    if (out > 255)
-        out = 255;
-    return (u8)out;
+static int getTapCooldownFrames(void)
+{
+    return (Settings.vibration_strength == 2) ? 5 : 4;
+}
+
+static u8 getLongPressLargePower(void)
+{
+    switch (Settings.vibration_strength) {
+        case 0: return 110; /* Low: gentle boost */
+        case 2: return 185; /* High: stronger clear boost */
+        case 1:
+        default: return 145; /* Medium: distinctly stronger than tap */
+    }
 }
 
 static void applyPadRumble(int mport, u8 small_on, u8 large_val)
@@ -149,60 +129,27 @@ static void applyPadRumble(int mport, u8 small_on, u8 large_val)
     act_keepalive[mport] = 0;
 }
 
-static void resetRumbleState(void)
+static void resetPadRumble(int mport)
 {
-    int i;
-    game_small_timer = 0;
-    game_small_cooldown = 0;
-    game_large_timer = 0;
-    game_large_power = 0;
-    game_large_cooldown = 0;
-    game_large_active_streak = 0;
-    noise_baseline = 0;
-    rumble_frame = 0;
-    noise_hist_idx = 0;
-    dmc_hist_idx = 0;
-    for (i = 0; i < RUMBLE_HIST_SIZE; i++) {
-        noise_hist[i].sig = 0;
-        noise_hist[i].frame = 0;
-        dmc_hist[i].sig = 0;
-        dmc_hist[i].frame = 0;
-    }
-    for (i = 0; i < 4; i++) {
-        btn_rumble_timer[i] = 0;
-    }
-}
+    if (mport < 0 || mport >= 4)
+        return;
 
-static int checkAndRecordSig(RumbleHist *hist, int *idx, unsigned int sig, unsigned int now,
-                             unsigned int min_gap, unsigned int max_gap)
-{
-    int i;
-    int is_repeat = 0;
-
-    if (sig == 0)
-        return 0;
-
-    for (i = 0; i < RUMBLE_HIST_SIZE; i++) {
-        if (hist[i].sig == sig) {
-            unsigned int delta = now - hist[i].frame;
-            if (delta >= min_gap && delta <= max_gap) {
-                is_repeat = 1;
-                break;
-            }
-        }
-    }
-
-    hist[*idx].sig = sig;
-    hist[*idx].frame = now;
-    *idx = (*idx + 1) % RUMBLE_HIST_SIZE;
-    return is_repeat;
+    btn_tap_timer[mport] = 0;
+    btn_tap_cooldown[mport] = 0;
+    btn_hold_timer[mport] = 0;
+    btn_hold_hold[mport] = 0;
+    btn_hold_power[mport] = 0;
+    btn_a_held_frames[mport] = 0;
+    btn_b_held_frames[mport] = 0;
+    btn_a_long_fired[mport] = 0;
+    btn_b_long_fired[mport] = 0;
 }
 
 void Stop_PS2Rumble()
 {
     int i;
-    resetRumbleState();
     for (i = 0; i < 4; i++) {
+        resetPadRumble(i);
         if (actuators[i] != 0) {
             applyPadRumble(i, 0, 0);
         }
@@ -212,140 +159,46 @@ void Stop_PS2Rumble()
 void Pulse_PS2RumbleTest()
 {
     int i;
+    int tap_frames;
     u8 large_val;
 
     if (Settings.vibration == 0 || actuators[0] == 0)
         return;
 
-    large_val = scaleRumbleLarge(220);
     /* Force immediate send for the test pulse */
     last_small[0] = 0xFF;
     last_large[0] = 0xFF;
-    applyPadRumble(0, 1, large_val);
 
-    for (i = 0; i < 8; i++) {
-        gsKit_vsync_wait();
+    tap_frames = getTapFrames();
+
+    if (Settings.vibration == 1) {
+        /* Tap Only: crisp small-motor-only click */
+        applyPadRumble(0, 1, 0);
+        for (i = 0; i < tap_frames; i++) {
+            gsKit_vsync_wait();
+        }
+    } else {
+        /* Tap + Hold: light tap -> brief pause -> stronger long-press bump */
+        large_val = getLongPressLargePower();
+        applyPadRumble(0, 1, 0);
+        for (i = 0; i < tap_frames; i++) {
+            gsKit_vsync_wait();
+        }
+        applyPadRumble(0, 0, 0);
+        for (i = 0; i < 6; i++) {
+            gsKit_vsync_wait();
+        }
+        applyPadRumble(0, 1, large_val);
+        for (i = 0; i < 5; i++) {
+            gsKit_vsync_wait();
+        }
+        applyPadRumble(0, 0, large_val);
+        for (i = 0; i < 5; i++) {
+            gsKit_vsync_wait();
+        }
     }
 
     applyPadRumble(0, 0, 0);
-}
-
-static void updateGameRumble(void)
-{
-    unsigned int noise_heavy = 0;
-    unsigned int noise_light = 0;
-    unsigned int noise_sig = 0;
-    unsigned int noise_swept = 0;
-    unsigned int dmc_hit = 0;
-    unsigned int dmc_sig = 0;
-    unsigned int threshold;
-    int noise_repeat = 0;
-    int dmc_repeat = 0;
-
-    FCEUSND_ConsumeRumbleEvents(&noise_heavy, &noise_light, &noise_sig,
-                                &noise_swept, &dmc_hit, &dmc_sig);
-
-    /* If game SFX vibration is disabled, just keep state drained and reset. */
-    if (Settings.vibration != 1 && Settings.vibration != 3) {
-        game_small_timer = 0;
-        game_small_cooldown = 0;
-        game_large_timer = 0;
-        game_large_power = 0;
-        game_large_cooldown = 0;
-        game_large_active_streak = 0;
-        noise_baseline = 0;
-        return;
-    }
-
-    rumble_frame++;
-
-    if (game_small_cooldown > 0)
-        game_small_cooldown--;
-    if (game_large_cooldown > 0)
-        game_large_cooldown--;
-
-    /* Check repeating percussion / music sample patterns */
-    if (noise_heavy > 0 || noise_light > 0) {
-        noise_repeat = checkAndRecordSig(noise_hist, &noise_hist_idx, noise_sig,
-                                         rumble_frame, 4, 45);
-    }
-    if (dmc_hit > 0) {
-        dmc_repeat = checkAndRecordSig(dmc_hist, &dmc_hist_idx, dmc_sig,
-                                       rumble_frame, 4, 55);
-    }
-
-    /* Adaptive noise baseline rejects steady loud tracks; no bypass! */
-    threshold = noise_baseline + 48;
-    if (noise_heavy > 0 || noise_light > 0) {
-        unsigned int peak_noise = (noise_heavy > noise_light) ? noise_heavy : noise_light;
-        noise_baseline = (noise_baseline * 7 + peak_noise) >> 3;
-    } else {
-        noise_baseline = (noise_baseline * 7) >> 3;
-    }
-
-    /* Heavy low-frequency noise: explosions, crashes, thunder.
-       Swept noise bypasses repetition filter (classic explosion SFX),
-       otherwise must not be a repeating drum beat and must spike over baseline. */
-    if (game_large_cooldown == 0 && noise_heavy >= 150 &&
-        (noise_swept || (!noise_repeat && noise_heavy >= threshold))) {
-        int power = (int)noise_heavy;
-        int dur = noise_swept ? 7 : 5;
-        if (power >= game_large_power) {
-            game_large_power = power;
-            if (dur > game_large_timer)
-                game_large_timer = dur;
-        }
-        if (game_small_cooldown == 0 && power >= 195 && game_small_timer < 2)
-            game_small_timer = 2;
-    }
-
-    /* Crisp mid-frequency noise: loud gunfire, brick breaks, strong hits */
-    if (game_small_cooldown == 0 && noise_light >= 175 &&
-        !noise_repeat && noise_light >= threshold) {
-        int dur = (noise_light >= 220) ? 3 : 2;
-        if (dur > game_small_timer)
-            game_small_timer = dur;
-    }
-
-    /* Non-repeating large DMC samples: punches, thunder, boss booms */
-    if (game_large_cooldown == 0 && dmc_hit >= 150 && !dmc_repeat) {
-        int power = (int)dmc_hit;
-        int dur = (power >= 210) ? 6 : 4;
-        if (power >= game_large_power) {
-            game_large_power = power;
-            if (dur > game_large_timer)
-                game_large_timer = dur;
-        }
-    }
-
-    /* Advance small motor timer with clean cooldown after stop */
-    if (game_small_timer > 0) {
-        game_small_timer--;
-        if (game_small_timer == 0)
-            game_small_cooldown = 7;
-    }
-
-    /* Advance large motor timer with sharp taper, cooldown, and hard cap */
-    if (game_large_timer > 0) {
-        game_large_active_streak++;
-        game_large_timer--;
-        if (game_large_active_streak >= 16) {
-            /* Safety cap: force a clean pause so looping SFX cannot buzz forever */
-            game_large_timer = 0;
-            game_large_power = 0;
-            game_large_cooldown = 16;
-            game_large_active_streak = 0;
-        } else if (game_large_timer == 0) {
-            game_large_power = 0;
-            game_large_cooldown = 12;
-            game_large_active_streak = 0;
-        } else {
-            /* Crisp exponential taper */
-            game_large_power = (game_large_power * 3) >> 2;
-        }
-    } else {
-        game_large_active_streak = 0;
-    }
 }
 
 static void waitPadReady(int port, int slot)
@@ -385,6 +238,7 @@ static int initializePad(int port, int slot)
     last_small[idx] = 0;
     last_large[idx] = 0;
     act_keepalive[idx] = 0;
+    resetPadRumble(idx);
 
     waitPadReady(port, slot);
 
@@ -495,7 +349,10 @@ static unsigned char Get_PS2Input(int mport)
     unsigned char P = 0;
     u16 port = 0;
     u16 slot = 0;
-    int btn_fired = 0;
+    int a_pressed = 0;
+    int b_pressed = 0;
+    int a_held = 0;
+    int b_held = 0;
     int pad_state;
     int retries = 0;
 
@@ -506,7 +363,7 @@ static unsigned char Get_PS2Input(int mport)
     if (pad_state == PAD_STATE_DISCONN) {
         pad_was_disconn[mport] = 1;
         actuators[mport] = 0;
-        btn_rumble_timer[mport] = 0;
+        resetPadRumble(mport);
         return 0;
     }
 
@@ -514,7 +371,7 @@ static unsigned char Get_PS2Input(int mport)
         if (pad_state == PAD_STATE_DISCONN) {
             pad_was_disconn[mport] = 1;
             actuators[mport] = 0;
-            btn_rumble_timer[mport] = 0;
+            resetPadRumble(mport);
             return 0;
         }
         pad_state = padGetState(port, slot);
@@ -532,12 +389,6 @@ static unsigned char Get_PS2Input(int mport)
         paddata[mport] = 0xffff ^ buttons[mport].btns;
         new_pad[mport] = paddata[mport] & ~old_pad[mport]; // For each press
         old_pad[mport] = paddata[mport];
-
-        if (paddata[mport] != 0) {
-            pad_active_frames[mport] = 60 * 30; /* mark controller active for 30s */
-        } else if (pad_active_frames[mport] > 0) {
-            pad_active_frames[mport]--;
-        }
 
         // JOY_Button is NES
         // P |= JOY_Button
@@ -571,13 +422,15 @@ static unsigned char Get_PS2Input(int mport)
         }
         if (paddata[mport] & Settings.PlayerInput[mport][5]) {
             P |= JOY_A;
+            a_held = 1;
             if (new_pad[mport] & Settings.PlayerInput[mport][5])
-                btn_fired = 1;
+                a_pressed = 1;
         }
         if (paddata[mport] & Settings.PlayerInput[mport][6]) {
             P |= JOY_B;
+            b_held = 1;
             if (new_pad[mport] & Settings.PlayerInput[mport][6])
-                btn_fired = 1;
+                b_pressed = 1;
         }
         if (paddata[mport] & Settings.PlayerInput[mport][7]) {
             P |= JOY_SELECT;
@@ -612,11 +465,14 @@ static unsigned char Get_PS2Input(int mport)
             P |= JOY_RIGHT;
         }
 
-        // Turbo A
+        // Turbo A (treated as A press/long-press for vibration; never buzzes per rapid cycle)
         if (paddata[mport] & Settings.PlayerInput[mport][13]) {
             if (!rapid_a[mport]) {
                 P |= JOY_A;
-                btn_fired = 1;
+            }
+            a_held = 1;
+            if (new_pad[mport] & Settings.PlayerInput[mport][13]) {
+                a_pressed = 1;
             }
             rapid_a[mport] = (rapid_a[mport] + 1) % (Settings.autofire_pattern + 2);
         }
@@ -624,11 +480,14 @@ static unsigned char Get_PS2Input(int mport)
             rapid_a[mport] = 0;
         }
 
-        // Turbo B
+        // Turbo B (treated as B press/long-press for vibration; never buzzes per rapid cycle)
         if (paddata[mport] & Settings.PlayerInput[mport][14]) {
             if (!rapid_b[mport]) {
                 P |= JOY_B;
-                btn_fired = 1;
+            }
+            b_held = 1;
+            if (new_pad[mport] & Settings.PlayerInput[mport][14]) {
+                b_pressed = 1;
             }
             rapid_b[mport] = (rapid_b[mport] + 1) % (Settings.autofire_pattern + 2);
         }
@@ -636,31 +495,82 @@ static unsigned char Get_PS2Input(int mport)
             rapid_b[mport] = 0;
         }
 
-        // Update DualShock 2 actuators according to Vibration mode
+        // Pure A/B press + long-press DualShock 2 vibration
         if (actuators[mport] != 0) {
             u8 small_out = 0;
             u8 large_out = 0;
 
-            if (Settings.vibration == 2 || Settings.vibration == 3) {
-                if (btn_fired) {
-                    btn_rumble_timer[mport] = 2; // crisp 2-frame tap
-                }
-                if (btn_rumble_timer[mport] > 0) {
-                    small_out = 1;
-                    btn_rumble_timer[mport]--;
-                }
+            if (Settings.vibration == 0) {
+                resetPadRumble(mport);
             } else {
-                btn_rumble_timer[mport] = 0;
-            }
+                int long_triggered = 0;
 
-            if ((Settings.vibration == 1 || Settings.vibration == 3) &&
-                (mport == 0 || pad_active_frames[mport] > 0)) {
-                if (game_small_timer > 0)
+                /* Initial press -> light crisp small-motor-only click */
+                if ((a_pressed || b_pressed) &&
+                    btn_tap_timer[mport] == 0 &&
+                    btn_tap_cooldown[mport] == 0) {
+                    btn_tap_timer[mport] = getTapFrames();
+                } else if (btn_tap_cooldown[mport] > 0) {
+                    btn_tap_cooldown[mport]--;
+                }
+
+                /* Track independent A / B hold durations for long press */
+                if (a_held) {
+                    if (btn_a_held_frames[mport] < 1000)
+                        btn_a_held_frames[mport]++;
+                    if (Settings.vibration >= 2 &&
+                        !btn_a_long_fired[mport] &&
+                        btn_a_held_frames[mport] >= LONG_PRESS_FRAMES) {
+                        btn_a_long_fired[mport] = 1;
+                        long_triggered = 1;
+                    }
+                } else {
+                    btn_a_held_frames[mport] = 0;
+                    btn_a_long_fired[mport] = 0;
+                }
+
+                if (b_held) {
+                    if (btn_b_held_frames[mport] < 1000)
+                        btn_b_held_frames[mport]++;
+                    if (Settings.vibration >= 2 &&
+                        !btn_b_long_fired[mport] &&
+                        btn_b_held_frames[mport] >= LONG_PRESS_FRAMES) {
+                        btn_b_long_fired[mport] = 1;
+                        long_triggered = 1;
+                    }
+                } else {
+                    btn_b_held_frames[mport] = 0;
+                    btn_b_long_fired[mport] = 0;
+                }
+
+                /* Long press -> slightly stronger small + large motor bump with smooth taper */
+                if (long_triggered) {
+                    btn_hold_power[mport] = (int)getLongPressLargePower();
+                    btn_hold_timer[mport] = 10; /* ~167ms clear boost */
+                    btn_hold_hold[mport] = 5;   /* hold peak 5 frames, then taper */
+                    if (btn_tap_timer[mport] < 5)
+                        btn_tap_timer[mport] = 5;
+                }
+
+                if (btn_tap_timer[mport] > 0) {
                     small_out = 1;
-                if (game_large_timer > 0) {
-                    u8 g_large = scaleRumbleLarge((unsigned int)game_large_power);
-                    if (g_large > large_out)
-                        large_out = g_large;
+                    btn_tap_timer[mport]--;
+                    if (btn_tap_timer[mport] == 0) {
+                        btn_tap_cooldown[mport] = getTapCooldownFrames();
+                    }
+                }
+
+                if (btn_hold_timer[mport] > 0) {
+                    large_out = (u8)btn_hold_power[mport];
+                    btn_hold_timer[mport]--;
+                    if (btn_hold_timer[mport] == 0) {
+                        btn_hold_hold[mport] = 0;
+                        btn_hold_power[mport] = 0;
+                    } else if (btn_hold_hold[mport] > 0) {
+                        btn_hold_hold[mport]--;
+                    } else {
+                        btn_hold_power[mport] = (btn_hold_power[mport] * 3) >> 2;
+                    }
                 }
             }
 
@@ -691,8 +601,6 @@ int Get_NESInput()
         exitgame = 0;
         return 1;
     }
-
-    updateGameRumble();
 
     NESButtons  = (Get_PS2Input(0) << 0); // First player
     NESButtons |= (Get_PS2Input(1) << 8); // Second player

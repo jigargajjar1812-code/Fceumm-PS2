@@ -191,111 +191,6 @@ static void SQReload(int x, uint8 V) {
 	//reloadfreq[x]=1;
 }
 
-#ifdef __PS2__
-/* Per-frame APU event accumulators for DualShock 2 rumble heuristics.
-   Designed strictly for game SFX (explosions, gunfire, big hits) while
-   rejecting background music (triangle basslines, hi-hats, steady snares,
-   and looping DPCM drum tracks). */
-static unsigned int ps2_rumble_noise_heavy = 0;
-static unsigned int ps2_rumble_noise_light = 0;
-static unsigned int ps2_rumble_noise_sig   = 0;
-static unsigned int ps2_rumble_noise_swept = 0;
-static unsigned int ps2_rumble_dmc_hit     = 0;
-static unsigned int ps2_rumble_dmc_sig     = 0;
-static uint8        ps2_rumble_last_nvol   = 0;
-static uint8        ps2_rumble_last_nper   = 0;
-static uint8        ps2_rumble_last_da     = 0;
-
-static void ps2_rumble_record_noise(uint8 ctrl, uint8 mode, uint8 len_byte, int is_retrigger) {
-	uint8 const_vol = ctrl & 0x10;
-	uint8 speed     = ctrl & 0x0F;
-	uint8 period    = mode & 0x0F;
-	uint8 metallic  = mode & 0x80;
-	uint8 len_idx   = (len_byte >> 3) & 0x1F;
-	uint8 len_val   = lengthtable[len_idx];
-	unsigned int strength;
-	unsigned int sig;
-
-	/* Short/metallic noise mode is almost always hi-hats, cymbals, or buzzy music */
-	if (metallic)
-		return;
-
-	if (const_vol) {
-		/* Ignore quiet/medium constant-volume percussion (typical snare/hi-hat) */
-		if (speed < 10) {
-			if (!(period >= 0x0C && speed >= 9))
-				return;
-		}
-		strength = (unsigned int)speed * 16; /* 144..240 */
-	} else {
-		/* Hardware envelope starts at 15 and decays at rate set by speed.
-		   Speed 0..2 decays rapidly (classic crisp hi-hat/snare music ticks). */
-		if (speed < 3)
-			return;
-		if (is_retrigger && !(ctrl & 0x20) && len_val < 0x0C)
-			return;
-		strength = 128 + (unsigned int)speed * 8; /* 152..248 */
-	}
-
-	if (strength > 255)
-		strength = 255;
-
-	/* Compact signature so ps2input.c can detect repeating drum patterns */
-	sig = ((unsigned int)period << 6) | ((unsigned int)(len_idx & 0x1F) << 1) | (const_vol ? 1 : 0);
-
-	/* Low-frequency noise (period >= 0x0A) = explosions, crashes, thunder, booms */
-	if (period >= 0x0A) {
-		unsigned int heavy = strength;
-		if (period >= 0x0C && heavy < 235)
-			heavy += 20;
-		if (heavy > ps2_rumble_noise_heavy) {
-			ps2_rumble_noise_heavy = heavy;
-			ps2_rumble_noise_sig   = sig;
-		}
-	} else if (period >= 0x05 && (const_vol ? (speed >= 12) : (speed >= 4))) {
-		/* Loud mid-frequency noise = gunfire, heavy hits, brick smashes */
-		if (strength > ps2_rumble_noise_light) {
-			ps2_rumble_noise_light = strength;
-			if (!ps2_rumble_noise_heavy)
-				ps2_rumble_noise_sig = sig;
-		}
-	}
-}
-
-static void ps2_rumble_reset_state(void) {
-	ps2_rumble_noise_heavy = 0;
-	ps2_rumble_noise_light = 0;
-	ps2_rumble_noise_sig   = 0;
-	ps2_rumble_noise_swept = 0;
-	ps2_rumble_dmc_hit     = 0;
-	ps2_rumble_dmc_sig     = 0;
-	ps2_rumble_last_nvol   = 0;
-	ps2_rumble_last_nper   = 0;
-	ps2_rumble_last_da     = 0;
-}
-
-void FCEUSND_ConsumeRumbleEvents(unsigned int *noise_heavy,
-                                 unsigned int *noise_light,
-                                 unsigned int *noise_sig,
-                                 unsigned int *noise_swept,
-                                 unsigned int *dmc_hit,
-                                 unsigned int *dmc_sig) {
-	if (noise_heavy) *noise_heavy = ps2_rumble_noise_heavy;
-	if (noise_light) *noise_light = ps2_rumble_noise_light;
-	if (noise_sig)   *noise_sig   = ps2_rumble_noise_sig;
-	if (noise_swept) *noise_swept = ps2_rumble_noise_swept;
-	if (dmc_hit)     *dmc_hit     = ps2_rumble_dmc_hit;
-	if (dmc_sig)     *dmc_sig     = ps2_rumble_dmc_sig;
-
-	ps2_rumble_noise_heavy = 0;
-	ps2_rumble_noise_light = 0;
-	ps2_rumble_noise_sig   = 0;
-	ps2_rumble_noise_swept = 0;
-	ps2_rumble_dmc_hit     = 0;
-	ps2_rumble_dmc_sig     = 0;
-}
-#endif
-
 static DECLFW(Write_PSG) {
 // FCEU_printf("APU1 %04x:%04x\n",A,V);
 	A &= 0x1F;
@@ -341,44 +236,13 @@ static DECLFW(Write_PSG) {
 	case 0xC: DoNoise();
 		EnvUnits[2].Mode = (V & 0x30) >> 4;
 		EnvUnits[2].Speed = (V & 0xF);
-#ifdef __PS2__
-		if (EnabledChannels & 0x8) {
-			uint8 new_vol = (V & 0x10) ? (V & 0x0F) : 15;
-			/* Catch strong software-driven blasts (e.g. explosions/shots) that
-			   jump sharply from quiet to loud without rewriting $400F. */
-			if (lengthcount[3] > 0 && (V & 0x10) && new_vol >= 12 &&
-			    new_vol >= (uint8)(ps2_rumble_last_nvol + 6)) {
-				ps2_rumble_record_noise(V, PSG[0xE], PSG[0xF], 0);
-			}
-			ps2_rumble_last_nvol = (V & 0x10) ? (V & 0x0F) : 0;
-		}
-#endif
 		break;
 	case 0xE: DoNoise();
-#ifdef __PS2__
-		{
-			uint8 new_per = V & 0x0F;
-			if (!(V & 0x80) && (EnabledChannels & 0x8) && lengthcount[3] > 0 &&
-			    ps2_rumble_last_nper != 0 && new_per != ps2_rumble_last_nper &&
-			    new_per >= 0x09 && ((PSG[0xC] & 0x10) ? (PSG[0xC] & 0x0F) >= 10 : (PSG[0xC] & 0x0F) >= 3)) {
-				/* Period sweep on loud low noise = classic explosion/blast SFX */
-				ps2_rumble_noise_swept = 1;
-				ps2_rumble_record_noise(PSG[0xC], V, PSG[0xF], 0);
-			}
-			ps2_rumble_last_nper = new_per;
-		}
-#endif
 		break;
 	case 0xF:
 		DoNoise();
-		if (EnabledChannels & 0x8) {
+		if (EnabledChannels & 0x8)
 			lengthcount[3] = lengthtable[(V >> 3) & 0x1f];
-#ifdef __PS2__
-			ps2_rumble_record_noise(PSG[0xC], PSG[0xE], V, 1);
-			if (PSG[0xC] & 0x10)
-				ps2_rumble_last_nvol = PSG[0xC] & 0x0F;
-#endif
-		}
 		EnvUnits[2].reloaddec = 1;
 		break;
 	case 0x10: DoPCM();
@@ -413,21 +277,6 @@ static DECLFW(Write_DMCRegs) {
 		break;
 	case 0x01: DoPCM();
 		RawDALatch = V & 0x7F;
-#ifdef __PS2__
-		{
-			int delta = (int)RawDALatch - (int)ps2_rumble_last_da;
-			if (delta < 0) delta = -delta;
-			if (delta >= 48) {
-				unsigned int s = (unsigned int)delta * 2;
-				if (s > 190) s = 190;
-				if (s > ps2_rumble_dmc_hit) {
-					ps2_rumble_dmc_hit = s;
-					ps2_rumble_dmc_sig = 0x10000U | (RawDALatch & 0x70);
-				}
-			}
-			ps2_rumble_last_da = RawDALatch;
-		}
-#endif
 		break;
 	case 0x02: DMCAddressLatch = V; break;
 	case 0x03: DMCSizeLatch = V; break;
@@ -447,21 +296,8 @@ static DECLFW(StatusWrite) {
 		if (!(V & (1 << x))) lengthcount[x] = 0;	/* Force length counters to 0. */
 
 	if (V & 0x10) {
-		if (!DMCSize) {
+		if (!DMCSize)
 			PrepDPCM();
-#ifdef __PS2__
-			/* Skip looping samples and small drum/percussion clips (< 385 bytes).
-			   Emit sample signature so ps2input.c can suppress repeating music beats. */
-			if (!(DMCFormat & 0x40) && DMCSizeLatch >= 0x18) {
-				unsigned int s = 135 + ((unsigned int)DMCSizeLatch * 2);
-				if (s > 255) s = 255;
-				if (s > ps2_rumble_dmc_hit) {
-					ps2_rumble_dmc_hit = s;
-					ps2_rumble_dmc_sig = ((unsigned int)DMCAddressLatch << 8) | DMCSizeLatch;
-				}
-			}
-#endif
-		}
 	} else {
 		DMCSize = 0;
 	}
@@ -1157,9 +993,6 @@ void FCEUSND_Reset(void) {
 	DMCAddress = 0;
 	DMCSize = 0;
 	DMCShift = 0;
-#ifdef __PS2__
-	ps2_rumble_reset_state();
-#endif
 }
 
 void FCEUSND_Power(void) {
