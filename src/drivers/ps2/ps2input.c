@@ -9,6 +9,7 @@
 
 #include "../../driver.h"
 #include "../../fceu.h"
+#include "../../sound.h"
 
 #include "ps2fceu.h"
 
@@ -19,9 +20,25 @@ u32 old_pad[4];
 static int mtapGetConnectionCached;
 static int rapid_a[4] = { 0 };
 static int rapid_b[4] = { 0 };
+
+/* Keep actAlign (motor slot mapping) separate from actDirect (motor speeds). */
 static char actAlign[4][6];
+static char actDirect[4][6];
 static int actuators[4] = { 0 };
-static int rumble_timer[4] = { 0 };
+static u8 last_small[4] = { 0 };
+static u8 last_large[4] = { 0 };
+static u8 act_keepalive[4] = { 0 };
+static u8 pad_was_disconn[4] = { 0 };
+static int pad_active_frames[4] = { 0 };
+
+/* Per-player button tactile rumble timers */
+static int btn_rumble_timer[4] = { 0 };
+
+/* Shared NES APU game-SFX rumble state */
+static int game_small_timer = 0;
+static int game_large_timer = 0;
+static int game_large_power = 0;
+static unsigned int noise_baseline = 0;
 
 u8 exitgame = 0;
 u8 fdsswap = 0;
@@ -32,10 +49,224 @@ static struct padButtonStatus buttons[4];
 
 extern void Ingame_Menu();
 
+static void getPadPortSlot(int mport, u16 *port, u16 *slot)
+{
+    if (mtapGetConnectionCached == 1) {
+        *port = 0;
+        *slot = (u16)mport;
+    } else {
+        *port = (u16)mport;
+        *slot = 0;
+    }
+}
+
+static u8 scaleRumbleLarge(unsigned int raw)
+{
+    unsigned int scale;
+    unsigned int min_kick;
+    unsigned int out;
+
+    if (raw == 0)
+        return 0;
+
+    switch (Settings.vibration_strength) {
+        case 0: /* Low */
+            scale = 150;
+            min_kick = 64;
+            break;
+        case 2: /* High */
+            scale = 256;
+            min_kick = 100;
+            break;
+        case 1: /* Medium */
+        default:
+            scale = 215;
+            min_kick = 80;
+            break;
+    }
+
+    out = (raw * scale) >> 8;
+    if (out < min_kick)
+        out = min_kick;
+    if (out > 255)
+        out = 255;
+    return (u8)out;
+}
+
+static void applyPadRumble(int mport, u8 small_on, u8 large_val)
+{
+    u16 port, slot;
+    int state;
+
+    if (mport < 0 || mport >= 4 || actuators[mport] == 0)
+        return;
+
+    getPadPortSlot(mport, &port, &slot);
+    state = padGetState(port, slot);
+    if (state != PAD_STATE_STABLE && state != PAD_STATE_FINDCTP1)
+        return;
+
+    small_on = small_on ? 1 : 0;
+
+    /* Only send SIF/SIO2 command when motor values change, or periodically
+       while active as a keepalive on real DualShock 2 hardware. */
+    if (small_on == last_small[mport] && large_val == last_large[mport]) {
+        if (small_on == 0 && large_val == 0)
+            return;
+        if (act_keepalive[mport] < 10) {
+            act_keepalive[mport]++;
+            return;
+        }
+    }
+
+    actDirect[mport][0] = small_on;
+    actDirect[mport][1] = large_val;
+    actDirect[mport][2] = 0;
+    actDirect[mport][3] = 0;
+    actDirect[mport][4] = 0;
+    actDirect[mport][5] = 0;
+    padSetActDirect(port, slot, actDirect[mport]);
+
+    last_small[mport] = small_on;
+    last_large[mport] = large_val;
+    act_keepalive[mport] = 0;
+}
+
+static void resetRumbleState(void)
+{
+    int i;
+    game_small_timer = 0;
+    game_large_timer = 0;
+    game_large_power = 0;
+    noise_baseline = 0;
+    for (i = 0; i < 4; i++) {
+        btn_rumble_timer[i] = 0;
+    }
+}
+
+void Stop_PS2Rumble()
+{
+    int i;
+    resetRumbleState();
+    for (i = 0; i < 4; i++) {
+        if (actuators[i] != 0) {
+            applyPadRumble(i, 0, 0);
+        }
+    }
+}
+
+void Pulse_PS2RumbleTest()
+{
+    int i;
+    u8 large_val;
+
+    if (Settings.vibration == 0 || actuators[0] == 0)
+        return;
+
+    large_val = scaleRumbleLarge(220);
+    /* Force immediate send for the test pulse */
+    last_small[0] = 0xFF;
+    last_large[0] = 0xFF;
+    applyPadRumble(0, 1, large_val);
+
+    for (i = 0; i < 8; i++) {
+        gsKit_vsync_wait();
+    }
+
+    applyPadRumble(0, 0, 0);
+}
+
+static void updateGameRumble(void)
+{
+    unsigned int noise_heavy = 0;
+    unsigned int noise_light = 0;
+    unsigned int dmc_hit = 0;
+    unsigned int tri_drop = 0;
+    unsigned int threshold;
+
+    FCEUSND_ConsumeRumbleEvents(&noise_heavy, &noise_light, &dmc_hit, &tri_drop);
+
+    /* If game SFX vibration is disabled, just keep state drained and reset. */
+    if (Settings.vibration != 1 && Settings.vibration != 3) {
+        game_small_timer = 0;
+        game_large_timer = 0;
+        game_large_power = 0;
+        noise_baseline = 0;
+        return;
+    }
+
+    /* Update adaptive noise baseline so steady background percussion fades
+       out while sudden explosions/gunfire break through cleanly. */
+    threshold = noise_baseline + 32;
+    if (noise_heavy > 0 || noise_light > 0) {
+        unsigned int peak_noise = (noise_heavy > noise_light) ? noise_heavy : noise_light;
+        noise_baseline = (noise_baseline * 7 + peak_noise) >> 3;
+    } else {
+        noise_baseline = (noise_baseline * 7) >> 3;
+    }
+
+    /* Heavy low-frequency noise: explosions, crashes, thunder */
+    if (noise_heavy >= 110 && (noise_heavy >= threshold || noise_heavy >= 195)) {
+        int power = (int)noise_heavy;
+        int dur = 6 + (power >> 5); /* 9..13 frames */
+        if (power >= game_large_power) {
+            game_large_power = power;
+            if (dur > game_large_timer)
+                game_large_timer = dur;
+        }
+        if (power >= 185 && game_small_timer < 3)
+            game_small_timer = 3;
+    }
+
+    /* Crisp mid/high-frequency noise: shots, hits, slashes, brick breaks */
+    if (noise_light >= 120 && noise_light >= threshold) {
+        int dur = (noise_light >= 200) ? 4 : 2;
+        if (dur > game_small_timer)
+            game_small_timer = dur;
+        if (noise_light >= 190 && game_large_power < 130) {
+            game_large_power = 130;
+            if (game_large_timer < 4)
+                game_large_timer = 4;
+        }
+    }
+
+    /* DPCM samples / direct DAC jumps: punches, big impacts, boss booms */
+    if (dmc_hit >= 115) {
+        int power = (int)dmc_hit;
+        int dur = 5 + (power >> 5); /* 8..12 frames */
+        if (power >= game_large_power) {
+            game_large_power = power;
+            if (dur > game_large_timer)
+                game_large_timer = dur;
+        }
+    }
+
+    /* Deep triangle bass drops/stomps (only if nothing stronger is active) */
+    if (tri_drop >= 140 && game_large_timer == 0) {
+        game_large_power = (int)tri_drop;
+        game_large_timer = 4;
+    }
+
+    /* Decay active rumble timers each frame for natural tapering */
+    if (game_small_timer > 0)
+        game_small_timer--;
+
+    if (game_large_timer > 0) {
+        game_large_timer--;
+        if (game_large_timer == 0) {
+            game_large_power = 0;
+        } else {
+            /* Gentle taper during tail frames */
+            game_large_power = (game_large_power * 15) >> 4;
+        }
+    }
+}
+
 static void waitPadReady(int port, int slot)
 {
     int state;
     int lastState;
+    int retries = 0;
     char stateString[16];
 
     state = padGetState(port, slot);
@@ -47,7 +278,7 @@ static void waitPadReady(int port, int slot)
         }
         lastState = state;
         state = padGetState(port, slot);
-        if (port == 1)
+        if (port == 1 || ++retries > 500000)
             break;
     }
     // Were the pad ever 'out of sync'?
@@ -62,6 +293,12 @@ static int initializePad(int port, int slot)
     int modes;
     int i;
     int idx;
+
+    idx = (mtapGetConnectionCached == 1) ? slot : port;
+    actuators[idx] = 0;
+    last_small[idx] = 0;
+    last_large[idx] = 0;
+    act_keepalive[idx] = 0;
 
     waitPadReady(port, slot);
 
@@ -112,13 +349,15 @@ static int initializePad(int port, int slot)
     padSetMainMode(port, slot, PAD_MMODE_DUALSHOCK, PAD_MMODE_UNLOCK);
 
     waitPadReady(port, slot);
-    idx = (mtapGetConnectionCached == 1) ? slot : port;
     actuators[idx] = padInfoAct(port, slot, -1, 0);
+    printf("# of actuators: %d\n", actuators[idx]);
     if (actuators[idx] != 0) {
         actAlign[idx][0] = 0; // small motor (0 or 1)
         actAlign[idx][1] = 1; // large motor (0 - 255)
         for (i = 2; i < 6; i++)
             actAlign[idx][i] = 0xff;
+        for (i = 0; i < 6; i++)
+            actDirect[idx][i] = 0;
         waitPadReady(port, slot);
         padSetActAlign(port, slot, actAlign[idx]);
     }
@@ -170,21 +409,36 @@ static unsigned char Get_PS2Input(int mport)
     unsigned char P = 0;
     u16 port = 0;
     u16 slot = 0;
+    int btn_fired = 0;
+    int pad_state;
+    int retries = 0;
 
-    if (mtapGetConnectionCached == 1)
-        slot = mport; // Using first port connected multitap, port = 0
-    else
-        port = mport; // Using first and second gamepad, slot = 0
+    getPadPortSlot(mport, &port, &slot);
 
-    // Check to see if pads are disconnected
-    ret[mport] = padGetState(port, slot);
-    while ((ret[mport] != PAD_STATE_STABLE) && (ret[mport] != PAD_STATE_FINDCTP1)) {
-        if (ret[mport] == PAD_STATE_DISCONN) {
-            printf("Pad(%d, %d) is disconnected\n", port, slot);
+    // Check to see if pads are disconnected or reconnecting
+    pad_state = padGetState(port, slot);
+    if (pad_state == PAD_STATE_DISCONN) {
+        pad_was_disconn[mport] = 1;
+        actuators[mport] = 0;
+        btn_rumble_timer[mport] = 0;
+        return 0;
+    }
+
+    while ((pad_state != PAD_STATE_STABLE) && (pad_state != PAD_STATE_FINDCTP1)) {
+        if (pad_state == PAD_STATE_DISCONN) {
+            pad_was_disconn[mport] = 1;
+            actuators[mport] = 0;
+            btn_rumble_timer[mport] = 0;
+            return 0;
         }
-        ret[mport] = padGetState(port, slot);
-        if (port == 1)
-            break;
+        pad_state = padGetState(port, slot);
+        if (port == 1 || ++retries > 2000)
+            return 0;
+    }
+
+    if (pad_was_disconn[mport]) {
+        pad_was_disconn[mport] = 0;
+        initializePad(port, slot);
     }
 
     ret[mport] = padRead(port, slot, &buttons[mport]); // port, slot, buttons
@@ -193,10 +447,18 @@ static unsigned char Get_PS2Input(int mport)
         new_pad[mport] = paddata[mport] & ~old_pad[mport]; // For each press
         old_pad[mport] = paddata[mport];
 
+        if (paddata[mport] != 0) {
+            pad_active_frames[mport] = 60 * 30; /* mark controller active for 30s */
+        } else if (pad_active_frames[mport] > 0) {
+            pad_active_frames[mport]--;
+        }
+
         // JOY_Button is NES
         // P |= JOY_Button
         if (new_pad[mport] == Settings.PlayerInput[mport][0]) {
+            Stop_PS2Rumble();
             Ingame_Menu();
+            Stop_PS2Rumble();
         }
         if (new_pad[mport] == Settings.PlayerInput[mport][1]) {
             FCEUI_SaveState(NULL);
@@ -223,9 +485,13 @@ static unsigned char Get_PS2Input(int mport)
         }
         if (paddata[mport] & Settings.PlayerInput[mport][5]) {
             P |= JOY_A;
+            if (new_pad[mport] & Settings.PlayerInput[mport][5])
+                btn_fired = 1;
         }
         if (paddata[mport] & Settings.PlayerInput[mport][6]) {
             P |= JOY_B;
+            if (new_pad[mport] & Settings.PlayerInput[mport][6])
+                btn_fired = 1;
         }
         if (paddata[mport] & Settings.PlayerInput[mport][7]) {
             P |= JOY_SELECT;
@@ -264,6 +530,7 @@ static unsigned char Get_PS2Input(int mport)
         if (paddata[mport] & Settings.PlayerInput[mport][13]) {
             if (!rapid_a[mport]) {
                 P |= JOY_A;
+                btn_fired = 1;
             }
             rapid_a[mport] = (rapid_a[mport] + 1) % (Settings.autofire_pattern + 2);
         }
@@ -275,6 +542,7 @@ static unsigned char Get_PS2Input(int mport)
         if (paddata[mport] & Settings.PlayerInput[mport][14]) {
             if (!rapid_b[mport]) {
                 P |= JOY_B;
+                btn_fired = 1;
             }
             rapid_b[mport] = (rapid_b[mport] + 1) % (Settings.autofire_pattern + 2);
         }
@@ -282,27 +550,36 @@ static unsigned char Get_PS2Input(int mport)
             rapid_b[mport] = 0;
         }
 
-        // Tactile rumble on A / B press or Turbo A / B active
+        // Update DualShock 2 actuators according to Vibration mode
         if (actuators[mport] != 0) {
-            int fire = (new_pad[mport] & Settings.PlayerInput[mport][5]) ||
-                       (new_pad[mport] & Settings.PlayerInput[mport][6]) ||
-                       ((paddata[mport] & Settings.PlayerInput[mport][13]) && !rapid_a[mport]) ||
-                       ((paddata[mport] & Settings.PlayerInput[mport][14]) && !rapid_b[mport]);
+            u8 small_out = 0;
+            u8 large_out = 0;
 
-            if (fire) {
-                rumble_timer[mport] = 3; // pulse length (~3 frames)
-            }
-
-            if (rumble_timer[mport] > 0) {
-                actAlign[mport][0] = 1;  // small motor ON (crisp tap)
-                actAlign[mport][1] = 90; // large motor gentle thump (0-255)
-                padSetActDirect(port, slot, actAlign[mport]);
-                rumble_timer[mport]--;
+            if (Settings.vibration == 2 || Settings.vibration == 3) {
+                if (btn_fired) {
+                    btn_rumble_timer[mport] = 3; // crisp ~3-frame pulse
+                }
+                if (btn_rumble_timer[mport] > 0) {
+                    small_out = 1;
+                    large_out = scaleRumbleLarge(105);
+                    btn_rumble_timer[mport]--;
+                }
             } else {
-                actAlign[mport][0] = 0;
-                actAlign[mport][1] = 0;
-                padSetActDirect(port, slot, actAlign[mport]);
+                btn_rumble_timer[mport] = 0;
             }
+
+            if ((Settings.vibration == 1 || Settings.vibration == 3) &&
+                (mport == 0 || pad_active_frames[mport] > 0)) {
+                if (game_small_timer > 0)
+                    small_out = 1;
+                if (game_large_timer > 0) {
+                    u8 g_large = scaleRumbleLarge((unsigned int)game_large_power);
+                    if (g_large > large_out)
+                        large_out = g_large;
+                }
+            }
+
+            applyPadRumble(mport, small_out, large_out);
         }
     }
     return P;
@@ -319,14 +596,18 @@ void Set_NESInput()
     }
     FCEUI_SetInput(0, SI_GAMEPAD, &NESButtons, attrib);
     FCEUI_SetInput(1, SI_GAMEPAD, &NESButtons, attrib);
+    Stop_PS2Rumble();
 }
 
 int Get_NESInput()
 {
     if (exitgame) {
+        Stop_PS2Rumble();
         exitgame = 0;
         return 1;
     }
+
+    updateGameRumble();
 
     NESButtons  = (Get_PS2Input(0) << 0); // First player
     NESButtons |= (Get_PS2Input(1) << 8); // Second player

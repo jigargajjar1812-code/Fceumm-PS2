@@ -649,6 +649,7 @@ void Ingame_Menu()
                     option_changed = 1;
                     break;
                 case 8:
+                    Stop_PS2Rumble();
                     FCEUI_ResetNES();
                     SetupNESGS();
                     return;
@@ -741,7 +742,28 @@ static void padbuttonToStr(u16 button, char button_name[9])
     strcpy(button_name, buttons[i]);
 }
 
-#define CONTROLS_N 14
+static const char *vibrationModeStr(u8 mode)
+{
+    switch (mode) {
+        case 1: return "Game SFX";
+        case 2: return "Buttons";
+        case 3: return "Both";
+        case 0:
+        default: return "Off";
+    }
+}
+
+static const char *vibrationStrengthStr(u8 strength)
+{
+    switch (strength) {
+        case 0: return "Low";
+        case 2: return "High";
+        case 1:
+        default: return "Medium";
+    }
+}
+
+#define CONTROLS_N 16
 #define CONTROLS_OFFSET (CONTROLS_N - 10)
 
 static void Ingame_Menu_Controls()
@@ -762,6 +784,8 @@ static void Ingame_Menu_Controls()
         { "< Back" },
         { "Autofire Pattern: "},
         { "4-Players Adaptor: " },
+        { "Vibration: " },
+        { "Vib Strength: " },
         { "Player: "},
         { "Joy A       | " },
         { "Joy B       | " },
@@ -786,7 +810,9 @@ static void Ingame_Menu_Controls()
         strcpy(options_state[2], "On");
     else
         strcpy(options_state[2], "Off");
-    strcpy(options_state[3], "1");
+    strcpy(options_state[3], vibrationModeStr(Settings.vibration));
+    strcpy(options_state[4], vibrationStrengthStr(Settings.vibration_strength));
+    strcpy(options_state[5], "1");
     for (i = 0; i < 10; i++) {
         padbuttonToStr(Settings.PlayerInput[player][i + 5], options_state[i + CONTROLS_OFFSET]);
     }
@@ -825,11 +851,13 @@ static void Ingame_Menu_Controls()
 
         if (selected) {
             if (selected == 2) {
+                Stop_PS2Rumble();
                 return;
             }
             i = selection;
 
             if (i == 0) {
+                Stop_PS2Rumble();
                 return;
             }
             else if (i == 1) {
@@ -853,6 +881,24 @@ static void Ingame_Menu_Controls()
                 option_changed = 1;
             }
             else if (i == 3) {
+                Settings.vibration++;
+                if (Settings.vibration >= 4) {
+                    Settings.vibration = 0;
+                }
+                strcpy(options_state[i], vibrationModeStr(Settings.vibration));
+                Pulse_PS2RumbleTest();
+                option_changed = 1;
+            }
+            else if (i == 4) {
+                Settings.vibration_strength++;
+                if (Settings.vibration_strength >= 3) {
+                    Settings.vibration_strength = 0;
+                }
+                strcpy(options_state[i], vibrationStrengthStr(Settings.vibration_strength));
+                Pulse_PS2RumbleTest();
+                option_changed = 1;
+            }
+            else if (i == 5) {
                 player++;
                 if (player >= 4) {
                     player = 0;

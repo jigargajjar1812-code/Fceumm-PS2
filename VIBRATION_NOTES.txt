@@ -1,0 +1,18 @@
+FCEUmm-PS2 (Custom Build with DualShock 2 Vibration)
+====================================================
+
+Files:
+- fceu-packed.elf : Compressed PS2 ELF (recommended for USB/MC0, ~477 KB)
+- fceu.elf        : Unpacked stripped PS2 ELF (~1.33 MB)
+
+How to use on PS2:
+1. Copy fceu-packed.elf (or fceu.elf) to your USB drive, HDD, or memory card.
+2. Launch it with wLaunchELF / FreeMCBoot (or PCSX2).
+3. Load any NES ROM. Vibration is enabled by default ("Game SFX" / "Medium").
+
+In-game settings:
+- Press L1 -> Configure Input >
+  - Vibration:    Off / Game SFX / Buttons / Both
+  - Vib Strength: Low / Medium / High
+- Toggling either option triggers a short test pulse on Player 1's DualShock 2.
+- To save settings permanently, choose "Save FCEUltra.cnf" in the Browser Options menu.

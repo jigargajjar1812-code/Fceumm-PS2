@@ -25,6 +25,8 @@ typedef struct {
     u8 input_4p_adaptor;
     int autofire_pattern;
     int current_palette;
+    u8 vibration;
+    u8 vibration_strength;
 } vars;
 
 typedef struct {
@@ -44,6 +46,8 @@ void SetupGSKit();
 void InitPS2();
 void init_custom_screen();
 void setupPS2Pad();
+void Stop_PS2Rumble();
+void Pulse_PS2RumbleTest();
 
 void SetDisplayOffset();
 void DrawScreen(GSGLOBAL *gsGlobal);
