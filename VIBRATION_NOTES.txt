@@ -1,15 +1,17 @@
-FCEUmm-PS2 (v0.4.5 — A/B Tap & Hold Vibration + Built-in NES Background)
-=========================================================================
+FCEUmm-PS2 (v0.4.6 — Fixed Boot Black Screen + A/B Tap & Hold + NES Background)
+================================================================================
 
 Files:
-- fceu-packed.elf : Compressed PS2 ELF (recommended for USB/MC0, ~484 KB)
-- fceu.elf        : Unpacked stripped PS2 ELF (~1.34 MB)
+- fceu-packed.elf : Compressed PS2 ELF (recommended for USB/MC0, ~599 KB)
+- fceu.elf        : Unpacked stripped PS2 ELF (~1.45 MB)
 - backg.jpg       : Optional standalone 640x480 copy of the background
 
-Built-in Background:
-- Embedded directly into fceu.elf & fceu-packed.elf (512x384 baseline JPEG,
-  shared between ROM Browser and In-Game Menu to save GS VRAM).
-- Displays automatically without needing any files on mc0:/FCEUMM/.
+Fix in v0.4.6:
+- Replaced ps2sdk libjpeg's broken jpgOpenRAW() decoder (whose _src_skip_input_data
+  is a no-op and _src_fill_input_buffer never advances input, causing a hang /
+  black screen on boot) with a zlib-compressed 512x384 GS_PSM_T8 (256-color)
+  texture + pre-swizzled CSM1 CLUT and FlushCache(0) before GIF DMA upload.
+- Uses 4x less GS VRAM (~197 KB vs ~786 KB) and decodes via built-in zlib.
 - Custom mc0:/FCEUMM/backg.jpg or strtg.jpg files still override it if present.
 
 Vibration Behavior (pure A/B press & long-press — zero audio/PPU heuristics):
