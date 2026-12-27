@@ -1,18 +1,25 @@
-FCEUmm-PS2 (Custom Build with DualShock 2 Vibration)
-====================================================
+FCEUmm-PS2 (v0.4.5 — A/B Tap & Hold Vibration + Built-in NES Background)
+=========================================================================
 
 Files:
-- fceu-packed.elf : Compressed PS2 ELF (recommended for USB/MC0, ~477 KB)
-- fceu.elf        : Unpacked stripped PS2 ELF (~1.33 MB)
+- fceu-packed.elf : Compressed PS2 ELF (recommended for USB/MC0, ~484 KB)
+- fceu.elf        : Unpacked stripped PS2 ELF (~1.34 MB)
+- backg.jpg       : Optional standalone 640x480 copy of the background
 
-How to use on PS2:
-1. Copy fceu-packed.elf (or fceu.elf) to your USB drive, HDD, or memory card.
-2. Launch it with wLaunchELF / FreeMCBoot (or PCSX2).
-3. Load any NES ROM. Vibration is enabled by default ("Game SFX" / "Medium").
+Built-in Background:
+- Embedded directly into fceu.elf & fceu-packed.elf (512x384 baseline JPEG,
+  shared between ROM Browser and In-Game Menu to save GS VRAM).
+- Displays automatically without needing any files on mc0:/FCEUMM/.
+- Custom mc0:/FCEUMM/backg.jpg or strtg.jpg files still override it if present.
 
-In-game settings:
-- Press L1 -> Configure Input >
-  - Vibration:    Off / Game SFX / Buttons / Both
-  - Vib Strength: Low / Medium / High
-- Toggling either option triggers a short test pulse on Player 1's DualShock 2.
-- To save settings permanently, choose "Save FCEUltra.cnf" in the Browser Options menu.
+Vibration Behavior (pure A/B press & long-press — zero audio/PPU heuristics):
+- Only A, B, Turbo A, and Turbo B trigger vibration.
+- Music, sound effects, D-pad, analog stick, Select, Start, and hotkeys stay silent.
+- Short / initial press: crisp light click on small motor only (2f/3f/4f).
+- Long press (held >= 15 frames / ~0.25s): distinct slightly stronger bump once
+  per hold (small 5f + large motor 10f: Low 110 / Medium 145 / High 185).
+
+In-game settings (L1 -> Configure Input >):
+- Vibration:    Off / Tap Only / Tap + Hold (default: Tap + Hold)
+- Vib Strength: Low / Medium / High (default: Medium)
+- Save permanently via "Save FCEUltra.cnf" in the Browser Options menu.
